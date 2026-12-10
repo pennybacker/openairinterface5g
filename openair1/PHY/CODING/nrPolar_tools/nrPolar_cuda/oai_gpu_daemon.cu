@@ -150,8 +150,9 @@ struct DaemonFftTask {
 };
 
 struct DaemonChestTask {
-  uint32_t freq_offset;      // offset in c16_t into d_rx_freq
+  uint32_t freq_offset;      // offset in c16_t into d_rx_freq (used when fd_sym_ptr == nullptr)
   uint32_t llr_out_offset;   // offset in c16_t into d_pdcch_llr
+  const int16_t *fd_sym_ptr; // zero-copy GPU pointer directly into /oai_oru_fd (or nullptr)
   uint16_t n_rb;
   uint16_t rb_offset;
   uint16_t dmrs_ref;
@@ -323,7 +324,7 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
   if (bidx >= num_tasks) return;
 
   const DaemonChestTask task = tasks[bidx];
-  const int16_t *__restrict__ rxF = rx_freq + (size_t)task.freq_offset * 2U;
+  const int16_t *__restrict__ rxF = task.fd_sym_ptr ? task.fd_sym_ptr : (rx_freq + (size_t)task.freq_offset * 2U);
   const uint32_t *__restrict__ gseq = gold_seqs + (size_t)task.dmrs_gold_idx * POLAR_GPU_GOLD_WORDS;
 
   __shared__ int16_t s_ch_r[276];
@@ -1093,6 +1094,9 @@ __global__ void fd_chanmod_dl_kernel(const oai_fd_c16_t *__restrict__ dl_raw,
   }
 }
 
+static oai_fd_shm_region_t *g_fd_shm_host = nullptr;
+static oai_fd_shm_region_t *g_fd_shm_dev = nullptr;
+
 static void chanmod_worker_main(void)
 {
   init_tdl_profiles_gpu();
@@ -1146,6 +1150,8 @@ static void chanmod_worker_main(void)
       continue;
     }
 
+    __atomic_store_n(&g_fd_shm_host, shm, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fd_shm_dev, shm_dev, __ATOMIC_RELEASE);
     __atomic_store_n(&shm->chanmod_daemon_ready, 1U, __ATOMIC_RELEASE);
     fprintf(stdout, "[CHANMOD] Attached zero-copy to %s (n_sc=%u, chanmod_enabled=%u)\n",
             OAI_FD_SHM_NAME, shm->n_sc_dl, shm->chanmod_enabled);
@@ -1252,6 +1258,9 @@ static void chanmod_worker_main(void)
     }
 
     __atomic_store_n(&shm->chanmod_daemon_ready, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fd_shm_dev, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fd_shm_host, nullptr, __ATOMIC_RELEASE);
+    cudaDeviceSynchronize();
     cudaHostUnregister(shm);
     munmap(shm, sizeof(oai_fd_shm_region_t));
     close(fd);
@@ -1543,19 +1552,38 @@ int main(int argc, char **argv)
           const uint16_t slot_rot_base =
               (uint16_t)((req.slot_rx % local_fep_cfg.slots_per_subframe) * local_fep_cfg.symbols_per_slot);
 
-          uint32_t sym_freq_off[POLAR_GPU_MAX_PDCCH_SYMBS];
-          for (int s = 0; s < nsym; ++s) {
-            const uint32_t copy_elems = req.is_freq_domain ? nbins : fft_sz;
-            memcpy(&h_rx_time[free_b][time_pos * 2U], req.rx_time[s], copy_elems * 2U * sizeof(int16_t));
-            h_fft_tasks[free_b][num_fft].time_offset = time_pos;
-            h_fft_tasks[free_b][num_fft].freq_offset = freq_pos;
-            h_fft_tasks[free_b][num_fft].rot_idx = (uint16_t)(slot_rot_base + req.start_symb + s);
-            h_fft_tasks[free_b][num_fft].is_freq_domain = req.is_freq_domain;
-            h_fft_tasks[free_b][num_fft].pad = 0;
-            sym_freq_off[s] = freq_pos;
-            time_pos += copy_elems;
-            freq_pos += nbins;
-            num_fft++;
+          uint32_t sym_freq_off[POLAR_GPU_MAX_PDCCH_SYMBS] = {0};
+          const int16_t *sym_fd_ptr[POLAR_GPU_MAX_PDCCH_SYMBS] = {nullptr};
+          oai_fd_shm_region_t *fd_host = __atomic_load_n(&g_fd_shm_host, __ATOMIC_ACQUIRE);
+          oai_fd_shm_region_t *fd_dev = __atomic_load_n(&g_fd_shm_dev, __ATOMIC_ACQUIRE);
+          if (req.is_freq_domain == 2 && fd_host && fd_dev && req.fd_ue_slot < OAI_FD_SHM_MAX_UES) {
+            const uint64_t f_abs = req.fd_abs_slot;
+            const bool use_faded = (__atomic_load_n(&fd_host->chanmod_enabled, __ATOMIC_ACQUIRE) != 0U);
+            const uint32_t u_idx = (uint32_t)(f_abs % OAI_FD_SHM_UE_DL_SLOTS);
+            const uint32_t r_idx = (uint32_t)(f_abs % OAI_FD_SHM_DL_RING_SLOTS);
+            for (int s = 0; s < nsym; ++s) {
+              const uint32_t sym = (uint32_t)req.start_symb + (uint32_t)s;
+              if (sym < OAI_FD_SHM_SYMS_PER_SLOT) {
+                const oai_fd_c16_t *p = use_faded
+                                            ? fd_dev->ues[req.fd_ue_slot].dl_grid[u_idx][sym]
+                                            : fd_dev->dl_grid[r_idx][sym];
+                sym_fd_ptr[s] = reinterpret_cast<const int16_t *>(p);
+              }
+            }
+          } else {
+            for (int s = 0; s < nsym; ++s) {
+              const uint32_t copy_elems = req.is_freq_domain ? nbins : fft_sz;
+              memcpy(&h_rx_time[free_b][time_pos * 2U], req.rx_time[s], copy_elems * 2U * sizeof(int16_t));
+              h_fft_tasks[free_b][num_fft].time_offset = time_pos;
+              h_fft_tasks[free_b][num_fft].freq_offset = freq_pos;
+              h_fft_tasks[free_b][num_fft].rot_idx = (uint16_t)(slot_rot_base + req.start_symb + s);
+              h_fft_tasks[free_b][num_fft].is_freq_domain = req.is_freq_domain;
+              h_fft_tasks[free_b][num_fft].pad = 0;
+              sym_freq_off[s] = freq_pos;
+              time_pos += copy_elems;
+              freq_pos += nbins;
+              num_fft++;
+            }
           }
 
           uint32_t ss_occ_llr_base[POLAR_GPU_MAX_SS][4];
@@ -1576,6 +1604,7 @@ int main(int argc, char **argv)
 
                 auto &ct = h_chest_tasks[free_b][num_chest++];
                 ct.freq_offset = sym_freq_off[local_s];
+                ct.fd_sym_ptr = sym_fd_ptr[local_s];
                 ct.llr_out_offset = pdcch_llr_pos + rel * sd.llr_size_symbol;
                 ct.n_rb = sd.n_rb;
                 ct.rb_offset = sd.rb_offset;
@@ -1607,13 +1636,17 @@ int main(int argc, char **argv)
         auto t1 = std::chrono::steady_clock::now();
         sum_in_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
 
-        gpuMemcpyAsync(d_rx_time[free_b], h_rx_time[free_b], (size_t)time_pos * 2U * sizeof(int16_t), gpuMemcpyHostToDevice, stream[free_b]);
-        gpuMemcpyAsync(d_fft_tasks[free_b], h_fft_tasks[free_b], (size_t)num_fft * sizeof(DaemonFftTask), gpuMemcpyHostToDevice, stream[free_b]);
+        if (num_fft > 0) {
+          gpuMemcpyAsync(d_rx_time[free_b], h_rx_time[free_b], (size_t)time_pos * 2U * sizeof(int16_t), gpuMemcpyHostToDevice, stream[free_b]);
+          gpuMemcpyAsync(d_fft_tasks[free_b], h_fft_tasks[free_b], (size_t)num_fft * sizeof(DaemonFftTask), gpuMemcpyHostToDevice, stream[free_b]);
+        }
         gpuMemcpyAsync(d_chest_tasks[free_b], h_chest_tasks[free_b], (size_t)num_chest * sizeof(DaemonChestTask), gpuMemcpyHostToDevice, stream[free_b]);
         gpuMemcpyAsync(d_fused_descs[free_b], h_fused_descs[free_b], (size_t)total_fused * sizeof(DaemonFusedCandDesc), gpuMemcpyHostToDevice, stream[free_b]);
 
-        pdcch_ofdm_fft_kernel<<<num_fft, 256, 0, stream[free_b]>>>(
-            d_rx_time[free_b], d_rx_freq[free_b], d_fft_tasks[free_b], d_fep_cfg, num_fft);
+        if (num_fft > 0) {
+          pdcch_ofdm_fft_kernel<<<num_fft, 256, 0, stream[free_b]>>>(
+              d_rx_time[free_b], d_rx_freq[free_b], d_fft_tasks[free_b], d_fep_cfg, num_fft);
+        }
         pdcch_chest_llr_kernel<<<num_chest, 256, 0, stream[free_b]>>>(
             d_rx_freq[free_b], d_pdcch_llr[free_b], d_chest_tasks[free_b], d_gold_seqs, num_chest);
         int grid_f = (total_fused + DAEMON_WARPS_PER_BLOCK - 1) / DAEMON_WARPS_PER_BLOCK;

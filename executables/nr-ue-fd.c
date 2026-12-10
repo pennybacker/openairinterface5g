@@ -608,6 +608,18 @@ bool nrue_fd_shm_enabled(void)
   return (env && env[0] == '1');
 }
 
+static bool fd_shm_get_slot(nr_ue_fd_ifdevice_t *dev, uint16_t *ue_slot, uint64_t *abs_slot)
+{
+  fd_shm_ue_t *f = (fd_shm_ue_t *)dev->priv;
+  if (!f || !f->shm || f->ue_slot < 0)
+    return false;
+  if (!__atomic_load_n(&f->shm->chanmod_daemon_ready, __ATOMIC_ACQUIRE))
+    return false;
+  *ue_slot = (uint16_t)f->ue_slot;
+  *abs_slot = f->cur_abs_slot;
+  return true;
+}
+
 static bool fd_shm_read_symbol(nr_ue_fd_ifdevice_t *dev, int frame, int slot, int symbol, c16_t *const *dst)
 {
   fd_shm_ue_t *f = (fd_shm_ue_t *)dev->priv;
@@ -841,23 +853,36 @@ static void *UE_fd_shm_thread(void *arg)
     }
 
     // TX slot processing (writeBlockSize=0 so RU_write is a no-op; fd_shm_write_slot/prach writes FD grids directly)
-    notifiedFIFO_elt_t *newTx = newNotifiedFIFO_elt(sizeof(nr_tx_thread_data_t), 0, 0, processSlotTX);
-    nr_tx_thread_data_t *curMsgTx = (nr_tx_thread_data_t *)NotifiedFifoData(newTx);
-    curMsgTx->proc = cur_proc;
-    curMsgTx->writeBlockSize = 0;
-    curMsgTx->UE = UE;
-    curMsgTx->ul_actors = f->ul_actors;
-    curMsgTx->absolute_deadline_us = 0;
-
     const int slot_tx = cur_proc.nr_slot_tx;
-    const int slot_and_frame = slot_tx + cur_proc.frame_tx * nb_slot_frame;
-    const uint64_t next_tx_saf = absolute_slot + (uint64_t)rx2tx + 1ULL;
-    const int wait_for_prev = (stream_status == STREAM_STATUS_SYNCED) ? 1 : 0;
-    curMsgTx->next_barrier = &UE->process_slot_tx_barriers[next_tx_saf % NUM_PROCESS_SLOT_TX_BARRIERS];
-    dynamic_barrier_update(&UE->process_slot_tx_barriers[slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS],
-                           tx_wait_for_dlsch[slot_tx] + wait_for_prev,
-                           start_process_slot_tx,
-                           newTx);
+    if (num_dl_actors == 0 && get_nrUE_params()->num_ul_actors == 0) {
+      // Inline zero-malloc fast path: DL already completed synchronously above
+      nr_tx_thread_data_t inline_txMsg = {
+          .proc = cur_proc,
+          .UE = UE,
+          .writeBlockSize = 0,
+          .next_barrier = NULL,
+          .absolute_deadline_us = 0,
+          .ul_actors = f->ul_actors,
+      };
+      processSlotTX(&inline_txMsg);
+    } else {
+      notifiedFIFO_elt_t *newTx = newNotifiedFIFO_elt(sizeof(nr_tx_thread_data_t), 0, 0, processSlotTX);
+      nr_tx_thread_data_t *curMsgTx = (nr_tx_thread_data_t *)NotifiedFifoData(newTx);
+      curMsgTx->proc = cur_proc;
+      curMsgTx->writeBlockSize = 0;
+      curMsgTx->UE = UE;
+      curMsgTx->ul_actors = f->ul_actors;
+      curMsgTx->absolute_deadline_us = 0;
+
+      const int slot_and_frame = slot_tx + cur_proc.frame_tx * nb_slot_frame;
+      const uint64_t next_tx_saf = absolute_slot + (uint64_t)rx2tx + 1ULL;
+      const int wait_for_prev = (stream_status == STREAM_STATUS_SYNCED) ? 1 : 0;
+      curMsgTx->next_barrier = &UE->process_slot_tx_barriers[next_tx_saf % NUM_PROCESS_SLOT_TX_BARRIERS];
+      dynamic_barrier_update(&UE->process_slot_tx_barriers[slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS],
+                             tx_wait_for_dlsch[slot_tx] + wait_for_prev,
+                             start_process_slot_tx,
+                             newTx);
+    }
     stream_status = STREAM_STATUS_SYNCED;
     tx_wait_for_dlsch[slot_tx] = 0;
   }
@@ -931,6 +956,7 @@ void init_NR_UE_fd_shm(PHY_VARS_NR_UE *UE)
       .read_symbol = fd_shm_read_symbol,
       .write_slot = fd_shm_write_slot,
       .write_prach = fd_shm_write_prach,
+      .get_fd_shm_slot = fd_shm_get_slot,
       .priv = f,
   };
   UE->fd_ifdevice = &f->dev;

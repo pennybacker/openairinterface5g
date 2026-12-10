@@ -999,7 +999,11 @@ bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *pro
     return true;
   }
 
-  if (ue->fd_ifdevice) {
+  if (ue->fd_ifdevice && ue->fd_ifdevice->get_fd_shm_slot
+      && ue->fd_ifdevice->get_fd_shm_slot(ue->fd_ifdevice, &req->fd_ue_slot, &req->fd_abs_slot)) {
+    // Zero-copy: GPU daemon reads PRB-contiguous FD symbols directly from /oai_oru_fd
+    req->is_freq_domain = 2;
+  } else if (ue->fd_ifdevice) {
     req->is_freq_domain = 1;
     const uint32_t n_sc = (uint32_t)fp->N_RB_DL * 12U;
     c16_t sym_buf[POLAR_GPU_MAX_FFT];

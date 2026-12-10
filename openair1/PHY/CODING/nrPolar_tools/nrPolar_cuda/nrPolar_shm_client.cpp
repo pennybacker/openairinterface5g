@@ -24,6 +24,7 @@ struct PolarDaemonClient {
   int shm_fd = -1;
   PolarShmRegion *shm_region = nullptr;
   int shm_slot = -1;
+  int8_t param_lut[65][17];
 };
 
 static PolarDaemonClient g_state;
@@ -95,6 +96,7 @@ int32_t polar_cuda_init_impl(void)
     pthread_mutex_unlock(&g_state.lock);
     return -1;
   }
+  memset(g_state.param_lut, -1, sizeof(g_state.param_lut));
   g_state.initialized = true;
   pthread_mutex_unlock(&g_state.lock);
   return 0;
@@ -128,10 +130,15 @@ int32_t polar_cuda_shutdown_impl(void)
 int polar_cuda_find_param_idx_impl(uint16_t dci_length, uint8_t agg_level)
 {
   if (!g_state.initialized || dci_length > 64 || agg_level > 16) return -1;
+  int8_t cached = g_state.param_lut[dci_length][agg_level];
+  if (cached >= 0) return (int)cached;
   uint32_t key = ((uint32_t)dci_length << 8) | agg_level;
   uint32_t n = __atomic_load_n(&g_state.shm_region->num_params, __ATOMIC_ACQUIRE);
   for (uint32_t i = 0; i < n; ++i) {
-    if (g_state.shm_region->param_keys[i] == key) return (int)i;
+    if (g_state.shm_region->param_keys[i] == key) {
+      g_state.param_lut[dci_length][agg_level] = (int8_t)i;
+      return (int)i;
+    }
   }
   return -1;
 }
@@ -189,6 +196,8 @@ int polar_cuda_register_param_impl(uint16_t dci_length,
   reg->param_keys[cur] = key;
   __atomic_store_n(&reg->num_params, cur + 1U, __ATOMIC_RELEASE);
   __atomic_store_n(&reg->param_lock, 0U, __ATOMIC_RELEASE);
+  if (dci_length <= 64 && agg_level <= 16)
+    g_state.param_lut[dci_length][agg_level] = (int8_t)cur;
   return (int)cur;
 }
 

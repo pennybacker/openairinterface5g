@@ -35,6 +35,7 @@ struct nr_ue_fd_ifdevice_s {
                       int Ncp,
                       int prach_start,
                       int repetitions);
+  bool (*get_fd_shm_slot)(nr_ue_fd_ifdevice_t *dev, uint16_t *ue_slot, uint64_t *abs_slot);
   void *priv;
 };
 

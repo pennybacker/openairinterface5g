@@ -467,12 +467,14 @@ void processSlotTX(void *arg)
         UE->if_inst->ul_indication(&ul_indication);
         stop_meas(&UE->ue_ul_indication_stats);
       }
-      dynamic_barrier_join(rxtxD->next_barrier);
+      if (rxtxD->next_barrier)
+        dynamic_barrier_join(rxtxD->next_barrier);
 
       transmit = phy_procedures_nrUE_TX(UE, proc, &phy_data, txp);
     }
   } else {
-    dynamic_barrier_join(rxtxD->next_barrier);
+    if (rxtxD->next_barrier)
+      dynamic_barrier_join(rxtxD->next_barrier);
     transmit = UE->sl_mode == SL_MODE2_SUPPORTED; // DL slot
   }
   // Note: SL non-transmit slots used to leave a stale waveform in txData here (a
@@ -481,7 +483,7 @@ void processSlotTX(void *arg)
   // calling phy_procedures_nrUE_SL_TX() above, whose OFDM modulator zeros this
   // slot's txData when no channel is scheduled.
   RU_write(rxtxD, sl_tx_action, transmit ? txp : NULL);
-  if (UE->sl_mode == SL_MODE2_SUPPORTED && proc->tx_slot_type == NR_SIDELINK_SLOT)
+  if (UE->sl_mode == SL_MODE2_SUPPORTED && proc->tx_slot_type == NR_SIDELINK_SLOT && rxtxD->next_barrier)
     dynamic_barrier_join(rxtxD->next_barrier);
   TracyCZoneEnd(ctx);
 }

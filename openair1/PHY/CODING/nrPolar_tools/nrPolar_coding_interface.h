@@ -49,8 +49,10 @@ typedef struct {
   uint8_t num_symbs;
   uint8_t num_ss;
   uint16_t num_candidates;
-  uint8_t is_freq_domain;
+  uint8_t is_freq_domain;   // 0=TD, 1=FD in rx_time, 2=zero-copy FD directly in /oai_oru_fd
   uint8_t pad;
+  uint16_t fd_ue_slot;
+  uint64_t fd_abs_slot;
   int16_t rx_time[POLAR_GPU_MAX_PDCCH_SYMBS][POLAR_GPU_MAX_FFT * 2];
   polar_fused_ss_desc_t ss[POLAR_GPU_MAX_SS];
   polar_fused_cand_desc_t cands[POLAR_GPU_MAX_CANDIDATES];
