@@ -13,5 +13,10 @@ add_library(polar STATIC
   nr_polar_matrix_and_array.c
   nr_polar_procedures.c
   nr_polar_sequence_pattern.c
+  nrPolar_coding_interface_load.c
 )
 target_link_libraries(polar PRIVATE utils)
+
+if (ENABLE_LDPC_CUDA)
+  add_subdirectory(nrPolar_cuda)
+endif()
