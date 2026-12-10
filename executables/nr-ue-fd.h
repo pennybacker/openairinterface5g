@@ -41,5 +41,8 @@ struct nr_ue_fd_ifdevice_s {
 /// Runs every UE instance in its own thread, all clients of one UE Low-PHY device.
 void init_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues);
 void term_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues);
+bool nrue_fd_shm_enabled(void);
+void init_NR_UE_fd_shm(PHY_VARS_NR_UE *UE);
+void term_NR_UE_fd_shm(PHY_VARS_NR_UE *UE);
 
 #endif

@@ -42,6 +42,10 @@
 #include "common/utils/actor/actor.h"
 #include "common/utils/barrier/barrier.h"
 #include "common/utils/threadPool/notified_fifo.h"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include "openair1/PHY/oai_oru_fd_shm.h"
 #include "common/utils/time_manager/time_manager.h"
 #include "common/utils/system.h"
 #include "common/utils/threadPool/pthread_utils.h"
@@ -53,7 +57,8 @@ extern int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
                                const UE_nr_rxtx_proc_t *proc,
                                int *tx_wait_for_dlsch,
                                nr_phy_data_t *phy_data,
-                               bool *stats_printed);
+                               bool *stats_printed,
+                               bool *sl_stats_printed);
 extern void *nrL1_UE_stats_thread(void *param);
 extern int nr_ue_slot_select(const fapi_nr_config_request_t *cfg, int nr_slot);
 extern int determine_N_TA_offset(PHY_VARS_NR_UE *ue);
@@ -434,7 +439,8 @@ static void *UE_fd_thread(void *arg)
     notifiedFIFO_elt_t *newRx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), curMsg.proc.nr_slot_tx, NULL, UE_dl_processing);
     nr_rxtx_thread_data_t *curMsgRx = NotifiedFifoData(newRx);
     *curMsgRx = (nr_rxtx_thread_data_t){.proc = curMsg.proc, .UE = UE};
-    const int ret = UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed);
+    bool sl_stats_printed = false;
+    const int ret = UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed, &sl_stats_printed);
     if (ret != INT_MAX)
       shiftForNextFrame = ret;
 
@@ -579,4 +585,384 @@ void term_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
   }
   ue_low_phy_device_destroy(fd_device);
   fd_device = NULL;
+}
+
+/* ============================================================================
+ * Zero-FFT Frequency-Domain SHM UE (connects directly to OAI nr-oru via /oai_oru_fd)
+ * ============================================================================ */
+
+typedef struct {
+  PHY_VARS_NR_UE *UE;
+  nr_ue_fd_ifdevice_t dev;
+  int shm_fd;
+  oai_fd_shm_region_t *shm;
+  int ue_slot;
+  uint64_t cur_abs_slot;
+  Actor_t *dl_actors;
+  Actor_t *ul_actors;
+} fd_shm_ue_t;
+
+bool nrue_fd_shm_enabled(void)
+{
+  const char *env = getenv("OAI_ORU_FD_SHM");
+  return (env && env[0] == '1');
+}
+
+static bool fd_shm_read_symbol(nr_ue_fd_ifdevice_t *dev, int frame, int slot, int symbol, c16_t *const *dst)
+{
+  fd_shm_ue_t *f = (fd_shm_ue_t *)dev->priv;
+  const oai_fd_shm_region_t *shm = f->shm;
+  const NR_DL_FRAME_PARMS *fp = &f->UE->frame_parms;
+  if (!shm || symbol < 0 || symbol >= OAI_FD_SHM_SYMS_PER_SLOT)
+    return false;
+
+  const uint64_t abs_slot = f->cur_abs_slot;
+  const oai_fd_c16_t *src = NULL;
+  if (__atomic_load_n(&shm->chanmod_enabled, __ATOMIC_ACQUIRE)
+      && __atomic_load_n(&shm->chanmod_daemon_ready, __ATOMIC_ACQUIRE)) {
+    const oai_fd_ue_slot_t *us = &shm->ues[f->ue_slot];
+    const uint32_t u_idx = (uint32_t)(abs_slot % OAI_FD_SHM_UE_DL_SLOTS);
+    if (us->dl_abs_slot[u_idx] == abs_slot && (us->dl_sym_mask[u_idx] & (1U << symbol))) {
+      src = us->dl_grid[u_idx][symbol];
+    }
+  } else {
+    const uint32_t r_idx = (uint32_t)(abs_slot % OAI_FD_SHM_DL_RING_SLOTS);
+    if (shm->dl_slot_abs[r_idx] == abs_slot && (shm->dl_sym_mask[r_idx] & (1U << symbol))) {
+      src = shm->dl_grid[r_idx][symbol];
+    }
+  }
+
+  const uint32_t fft_sz = fp->ofdm_symbol_size;
+  const uint32_t n_sc = shm->n_sc_dl;
+  if (!src) {
+    memset(dst[0], 0, fft_sz * sizeof(c16_t));
+    return true;
+  }
+
+  // nr_slot_fep / nr_symbol_fep outputs PRB-contiguous [0..n_sc-1] directly!
+  memcpy(dst[0], src, n_sc * sizeof(c16_t));
+  if (fft_sz > n_sc) {
+    memset(dst[0] + n_sc, 0, (fft_sz - n_sc) * sizeof(c16_t));
+  }
+  return true;
+}
+
+static void fd_shm_write_slot(nr_ue_fd_ifdevice_t *dev,
+                              int hfn,
+                              int frame,
+                              int slot,
+                              int nb_ant_tx,
+                              c16_t **txdataF,
+                              const bool *was_symbol_used)
+{
+  (void)hfn;
+  (void)nb_ant_tx;
+  fd_shm_ue_t *f = (fd_shm_ue_t *)dev->priv;
+  oai_fd_shm_region_t *shm = f->shm;
+  if (!shm || f->ue_slot < 0)
+    return;
+
+  const NR_DL_FRAME_PARMS *fp = &f->UE->frame_parms;
+  const uint32_t fft_sz = fp->ofdm_symbol_size;
+  const uint32_t n_sc = shm->n_sc_ul;
+
+  const uint64_t fs_key = (uint64_t)frame * (uint64_t)fp->slots_per_frame + (uint64_t)slot;
+  const uint32_t ul_idx = (uint32_t)(fs_key % OAI_FD_SHM_UL_RING_SLOTS);
+  oai_fd_ue_slot_t *us = &shm->ues[f->ue_slot];
+
+  uint16_t mask = 0;
+  for (int sym = 0; sym < fp->symbols_per_slot; sym++) {
+    if (!was_symbol_used[sym])
+      continue;
+    const c16_t *src = &txdataF[0][sym * fft_sz];
+    oai_fd_c16_t *dst = us->ul_grid[ul_idx][sym];
+    // txdataF is already PRB-contiguous (FFT-shifted) at [0..n_sc-1]
+    memcpy(dst, src, n_sc * sizeof(c16_t));
+    mask |= (uint16_t)(1U << sym);
+  }
+  if (mask) {
+    us->ul_abs_slot[ul_idx] = fs_key;
+    __atomic_store_n(&us->ul_sym_mask[ul_idx], mask, __ATOMIC_RELEASE);
+  }
+}
+
+static void fd_shm_write_prach(nr_ue_fd_ifdevice_t *dev,
+                               int frame,
+                               int slot,
+                               const c16_t *prachF,
+                               int dftlen,
+                               int Ncp,
+                               int prach_start,
+                               int repetitions)
+{
+  (void)Ncp;
+  (void)repetitions;
+  fd_shm_ue_t *f = (fd_shm_ue_t *)dev->priv;
+  oai_fd_shm_region_t *shm = f->shm;
+  if (!shm || f->ue_slot < 0 || !prachF || dftlen <= 0)
+    return;
+
+  const NR_DL_FRAME_PARMS *fp = &f->UE->frame_parms;
+  oai_fd_ue_slot_t *us = &shm->ues[f->ue_slot];
+  // prach_start is a time-domain sample offset; locate the actual start bin of the 139 non-zero
+  // PRACH subcarriers in prachF[0..dftlen-1] (0->non-zero transition, wrapping mod dftlen).
+  (void)prach_start;
+  int k = -1;
+  for (int i = 0; i < dftlen; i++) {
+    int prev = (i == 0) ? (dftlen - 1) : (i - 1);
+    if ((prachF[i].r != 0 || prachF[i].i != 0) && (prachF[prev].r == 0 && prachF[prev].i == 0)) {
+      k = i;
+      break;
+    }
+  }
+  if (k < 0)
+    return;
+  for (int i = 0; i < OAI_FD_SHM_PRACH_LEN; i++) {
+    us->prach_re[i].r = prachF[k].r;
+    us->prach_re[i].i = prachF[k].i;
+    if (++k == dftlen) k = 0;
+  }
+  us->prach_len = OAI_FD_SHM_PRACH_LEN;
+  us->prach_abs_slot = (uint64_t)frame * (uint64_t)fp->slots_per_frame + (uint64_t)slot;
+  __atomic_store_n(&us->prach_valid, 1U, __ATOMIC_RELEASE);
+}
+
+static void *UE_fd_shm_thread(void *arg)
+{
+  fd_shm_ue_t *f = (fd_shm_ue_t *)arg;
+  PHY_VARS_NR_UE *UE = f->UE;
+  oai_fd_shm_region_t *shm = f->shm;
+  NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
+  const int nb_slot_frame = fp->slots_per_frame;
+  const int rx2tx = get_nrUE_params()->ue_capability_rx2tx;
+  const int num_dl_actors = get_nrUE_params()->num_dl_actors;
+
+  InitSinLUT();
+  for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++)
+    dynamic_barrier_init(&UE->process_slot_tx_barriers[i]);
+
+  nr_rxtx_thread_data_t inline_rxMsg = {0};
+  int tx_wait_for_dlsch[NR_MAX_SLOTS_PER_FRAME] = {0};
+  bool stats_printed = false;
+  bool sl_stats_printed = false;
+  enum stream_status_e stream_status = STREAM_STATUS_UNSYNC;
+
+  // Wait until nr-oru publishes at least one slot, then align to the next slot 0 (SSB frame)
+  while (!oai_exit && __atomic_load_n(&shm->dl_pub_abs_slot, __ATOMIC_ACQUIRE) == 0) {
+    uint32_t seq = __atomic_load_n(&shm->dl_futex, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&shm->dl_pub_abs_slot, __ATOMIC_ACQUIRE) > 0) break;
+    oai_fd_futex_wait(&shm->dl_futex, seq, 20000000L);
+  }
+
+  uint64_t cur = __atomic_load_n(&shm->dl_pub_abs_slot, __ATOMIC_ACQUIRE);
+  uint64_t next_slot = ((cur / (uint64_t)nb_slot_frame) + 1ULL) * (uint64_t)nb_slot_frame;
+  // Align to an even frame (SSB period = 20 ms)
+  if (((next_slot / (uint64_t)nb_slot_frame) % 2ULL) != 0ULL)
+    next_slot += (uint64_t)nb_slot_frame;
+
+  fp->Nid_cell = shm->pci;
+  fp->ssb_index = 0;
+  fp->half_frame_bit = 0;
+  UE->symbol_offset = 2;
+  UE->is_synchronized = 1;
+  UE->timing_advance = 0;
+  UE->N_TA_offset = determine_N_TA_offset(UE);
+  LOG_A(NR_PHY, "[FD_SHM_UE] UE slot %d synchronized directly in frequency domain (PCI %u, start abs_slot %lu)\n",
+        f->ue_slot, fp->Nid_cell, (unsigned long)next_slot);
+
+  while (!oai_exit && __atomic_load_n(&shm->running, __ATOMIC_ACQUIRE)) {
+    uint64_t pub = __atomic_load_n(&shm->dl_pub_abs_slot, __ATOMIC_ACQUIRE);
+    while (pub < next_slot && !oai_exit && __atomic_load_n(&shm->running, __ATOMIC_ACQUIRE)) {
+      uint32_t seq = __atomic_load_n(&shm->dl_futex, __ATOMIC_ACQUIRE);
+      pub = __atomic_load_n(&shm->dl_pub_abs_slot, __ATOMIC_ACQUIRE);
+      if (pub >= next_slot) break;
+      oai_fd_futex_wait(&shm->dl_futex, seq, 20000000L);
+      pub = __atomic_load_n(&shm->dl_pub_abs_slot, __ATOMIC_ACQUIRE);
+    }
+    if (oai_exit || !__atomic_load_n(&shm->running, __ATOMIC_ACQUIRE))
+      break;
+    if (pub > next_slot + 32) {
+      // Fell >16ms behind (beyond half the 64-slot DL ring): reset TX barriers so wait_for_prev cannot deadlock
+      for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++)
+        dynamic_barrier_reset(&UE->process_slot_tx_barriers[i]);
+      memset(tx_wait_for_dlsch, 0, sizeof(tx_wait_for_dlsch));
+      stream_status = STREAM_STATUS_UNSYNC;
+      next_slot = pub;
+    }
+
+    const uint64_t absolute_slot = next_slot++;
+    f->cur_abs_slot = absolute_slot;
+
+    time_manager_iq_samples(1, nb_slot_frame * 100);
+
+    const int slot_nr = (int)(absolute_slot % (uint64_t)nb_slot_frame);
+    const uint64_t abs_frame_rx = absolute_slot / (uint64_t)nb_slot_frame;
+    const uint64_t abs_slot_tx = absolute_slot + (uint64_t)rx2tx;
+    const uint64_t abs_frame_tx = abs_slot_tx / (uint64_t)nb_slot_frame;
+
+    UE_nr_rxtx_proc_t cur_proc = {0};
+    cur_proc.nr_slot_rx = slot_nr;
+    cur_proc.nr_slot_tx = (int)(abs_slot_tx % (uint64_t)nb_slot_frame);
+    cur_proc.frame_rx = (int)(abs_frame_rx % MAX_FRAME_NUMBER);
+    cur_proc.frame_tx = (int)(abs_frame_tx % MAX_FRAME_NUMBER);
+    cur_proc.hfn_rx = (int)(abs_frame_rx / MAX_FRAME_NUMBER);
+    cur_proc.hfn_tx = (int)(abs_frame_tx / MAX_FRAME_NUMBER);
+    if (UE->received_config_request) {
+      cur_proc.rx_slot_type = nr_ue_slot_select(&UE->nrUE_config, cur_proc.nr_slot_rx);
+      cur_proc.tx_slot_type = nr_ue_slot_select(&UE->nrUE_config, cur_proc.nr_slot_tx);
+    } else {
+      cur_proc.rx_slot_type = NR_DOWNLINK_SLOT;
+      cur_proc.tx_slot_type = NR_DOWNLINK_SLOT;
+    }
+
+    if (cur_proc.nr_slot_rx == 0)
+      nr_ue_rrc_timer_trigger(UE->Mod_id, cur_proc.hfn_rx, cur_proc.frame_rx, cur_proc.gNB_id);
+
+    if (num_dl_actors > 0) {
+      notifiedFIFO_elt_t *newRx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), cur_proc.nr_slot_tx, NULL, UE_dl_processing);
+      nr_rxtx_thread_data_t *curMsgRx = (nr_rxtx_thread_data_t *)NotifiedFifoData(newRx);
+      *curMsgRx = (nr_rxtx_thread_data_t){.proc = cur_proc, .UE = UE};
+      UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed, &sl_stats_printed);
+      pushNotifiedFIFO(&f->dl_actors[cur_proc.nr_slot_rx % num_dl_actors].fifo, newRx);
+    } else {
+      inline_rxMsg.proc = cur_proc;
+      inline_rxMsg.UE = UE;
+      inline_rxMsg.phy_data.phy_pdcch_config.nb_search_space = 0;
+      inline_rxMsg.phy_data.n_dlsch_codewords = 0;
+      inline_rxMsg.phy_data.dlsch[0].active = false;
+      inline_rxMsg.phy_data.dlsch[1].active = false;
+      inline_rxMsg.phy_data.sl_rx_action = 0;
+      for (int c = 0; c < inline_rxMsg.phy_data.num_csirs; c++)
+        inline_rxMsg.phy_data.csirs_vars[c].active = false;
+      inline_rxMsg.phy_data.num_csirs = 0;
+      inline_rxMsg.phy_data.csiim_vars.active = false;
+      UE_dl_preprocessing(UE, &inline_rxMsg.proc, tx_wait_for_dlsch, &inline_rxMsg.phy_data, &stats_printed, &sl_stats_printed);
+      UE_dl_processing(&inline_rxMsg);
+    }
+
+    // TX slot processing (writeBlockSize=0 so RU_write is a no-op; fd_shm_write_slot/prach writes FD grids directly)
+    notifiedFIFO_elt_t *newTx = newNotifiedFIFO_elt(sizeof(nr_tx_thread_data_t), 0, 0, processSlotTX);
+    nr_tx_thread_data_t *curMsgTx = (nr_tx_thread_data_t *)NotifiedFifoData(newTx);
+    curMsgTx->proc = cur_proc;
+    curMsgTx->writeBlockSize = 0;
+    curMsgTx->UE = UE;
+    curMsgTx->ul_actors = f->ul_actors;
+    curMsgTx->absolute_deadline_us = 0;
+
+    const int slot_tx = cur_proc.nr_slot_tx;
+    const int slot_and_frame = slot_tx + cur_proc.frame_tx * nb_slot_frame;
+    const uint64_t next_tx_saf = absolute_slot + (uint64_t)rx2tx + 1ULL;
+    const int wait_for_prev = (stream_status == STREAM_STATUS_SYNCED) ? 1 : 0;
+    curMsgTx->next_barrier = &UE->process_slot_tx_barriers[next_tx_saf % NUM_PROCESS_SLOT_TX_BARRIERS];
+    dynamic_barrier_update(&UE->process_slot_tx_barriers[slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS],
+                           tx_wait_for_dlsch[slot_tx] + wait_for_prev,
+                           start_process_slot_tx,
+                           newTx);
+    stream_status = STREAM_STATUS_SYNCED;
+    tx_wait_for_dlsch[slot_tx] = 0;
+  }
+
+  for (int i = 0; i < get_nrUE_params()->num_ul_actors; i++)
+    shutdown_actor(&f->ul_actors[i]);
+  for (int i = 0; i < get_nrUE_params()->num_dl_actors; i++)
+    shutdown_actor(&f->dl_actors[i]);
+  return NULL;
+}
+
+void init_NR_UE_fd_shm(PHY_VARS_NR_UE *UE)
+{
+  int fd = shm_open(OAI_FD_SHM_NAME, O_RDWR, 0);
+  AssertFatal(fd >= 0, "[FD_SHM_UE] shm_open(%s) failed: %s (is nr-oru running with OAI_ORU_FD_SHM=1?)\n",
+              OAI_FD_SHM_NAME, strerror(errno));
+  void *ptr = mmap(NULL, sizeof(oai_fd_shm_region_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  AssertFatal(ptr != MAP_FAILED, "[FD_SHM_UE] mmap failed: %s\n", strerror(errno));
+  oai_fd_shm_region_t *shm = (oai_fd_shm_region_t *)ptr;
+  AssertFatal(shm->magic == OAI_FD_SHM_MAGIC && shm->version == OAI_FD_SHM_VERSION,
+              "[FD_SHM_UE] invalid SHM header\n");
+
+  int slot = -1;
+  uint32_t my_pid = (uint32_t)getpid();
+  for (int i = 0; i < OAI_FD_SHM_MAX_UES; i++) {
+    uint32_t st = __atomic_load_n(&shm->ues[i].state, __ATOMIC_ACQUIRE);
+    if (st == OAI_FD_UE_ACTIVE) {
+      pid_t old_pid = (pid_t)shm->ues[i].pid;
+      if (old_pid > 0 && kill(old_pid, 0) != 0 && errno == ESRCH) {
+        __atomic_compare_exchange_n(&shm->ues[i].state, &st, OAI_FD_UE_FREE, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+      }
+    }
+    uint32_t expected = OAI_FD_UE_FREE;
+    if (__atomic_compare_exchange_n(&shm->ues[i].state, &expected, OAI_FD_UE_ACTIVE, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      shm->ues[i].pid = my_pid;
+      shm->ues[i].prach_valid = 0;
+      for (int s = 0; s < OAI_FD_SHM_UL_RING_SLOTS; s++)
+        shm->ues[i].ul_sym_mask[s] = 0;
+      // Optional per-UE channel config from env vars (OAI_FD_CHAN_MODEL, OAI_FD_SNR_DB, OAI_FD_DS_NS, OAI_FD_DOPPLER_HZ)
+      const char *cm = getenv("OAI_FD_CHAN_MODEL");
+      shm->ues[i].chan.chan_model = cm ? (uint32_t)atoi(cm) : OAI_FD_CHAN_NONE;
+      const char *snr = getenv("OAI_FD_SNR_DB");
+      shm->ues[i].chan.snr_db = snr ? (float)atof(snr) : 30.0f;
+      const char *pl = getenv("OAI_FD_PATHLOSS_DB");
+      shm->ues[i].chan.pathloss_db = pl ? (float)atof(pl) : 0.0f;
+      const char *ds = getenv("OAI_FD_DS_NS");
+      shm->ues[i].chan.delay_spread_ns = ds ? (float)atof(ds) : 30.0f;
+      const char *dop = getenv("OAI_FD_DOPPLER_HZ");
+      shm->ues[i].chan.doppler_hz = dop ? (float)atof(dop) : 5.0f;
+      shm->ues[i].chan.rng_seed = 0x9E3779B9U ^ (uint32_t)(i + 1) * 2654435761U;
+      slot = i;
+      break;
+    }
+  }
+  AssertFatal(slot >= 0, "[FD_SHM_UE] no free UE slots in %s (max %d)\n", OAI_FD_SHM_NAME, OAI_FD_SHM_MAX_UES);
+
+  fd_shm_ue_t *f = calloc(1, sizeof(*f));
+  AssertFatal(f != NULL, "OOM\n");
+  f->UE = UE;
+  f->shm_fd = fd;
+  f->shm = shm;
+  f->ue_slot = slot;
+  const int num_dl_actors = get_nrUE_params()->num_dl_actors;
+  const int num_ul_actors = get_nrUE_params()->num_ul_actors;
+  f->dl_actors = calloc(num_dl_actors > 0 ? num_dl_actors : 1, sizeof(*f->dl_actors));
+  f->ul_actors = calloc(num_ul_actors > 0 ? num_ul_actors : 1, sizeof(*f->ul_actors));
+  init_ue_actors(NULL, f->dl_actors, f->ul_actors);
+  f->dev = (nr_ue_fd_ifdevice_t){
+      .read_symbol = fd_shm_read_symbol,
+      .write_slot = fd_shm_write_slot,
+      .write_prach = fd_shm_write_prach,
+      .priv = f,
+  };
+  UE->fd_ifdevice = &f->dev;
+
+  char name[32];
+  snprintf(name, sizeof(name), "UEfdshm_%d", UE->Mod_id);
+  threadCreate(&UE->main_thread, UE_fd_shm_thread, f, name, -1, OAI_PRIORITY_RT_MAX);
+  if (!IS_SOFTMODEM_NOSTATS) {
+    snprintf(name, sizeof(name), "L1_UE_stats_%d", UE->Mod_id);
+    threadCreate(&UE->stat_thread, nrL1_UE_stats_thread, UE, name, -1, OAI_PRIORITY_RT_LOW);
+  }
+}
+
+void term_NR_UE_fd_shm(PHY_VARS_NR_UE *UE)
+{
+  if (!UE || !UE->fd_ifdevice)
+    return;
+  fd_shm_ue_t *f = (fd_shm_ue_t *)UE->fd_ifdevice->priv;
+  if (UE->main_thread) {
+    pthread_join(UE->main_thread, NULL);
+    UE->main_thread = 0;
+  }
+  if (!IS_SOFTMODEM_NOSTATS && UE->stat_thread) {
+    pthread_join(UE->stat_thread, NULL);
+    UE->stat_thread = 0;
+  }
+  if (f && f->shm && f->ue_slot >= 0) {
+    f->shm->ues[f->ue_slot].pid = 0;
+    __atomic_store_n(&f->shm->ues[f->ue_slot].state, OAI_FD_UE_FREE, __ATOMIC_RELEASE);
+    munmap(f->shm, sizeof(oai_fd_shm_region_t));
+    if (f->shm_fd >= 0) close(f->shm_fd);
+  }
+  UE->fd_ifdevice = NULL;
+  free(f);
 }

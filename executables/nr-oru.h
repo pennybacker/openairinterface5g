@@ -98,5 +98,8 @@ void *oru_south_read_thread(void *arg);
 void *oru_south_write_thread(void *arg);
 void prepare_prach_item(ORU_t *oru);
 void oru_self_diagnosis(ORU_t *oru);
+bool oru_fd_shm_enabled(void);
+void oru_fd_shm_server_init(const NR_DL_FRAME_PARMS *fp, int prach_msg1_freq);
+void oru_fd_shm_server_shutdown(void);
 
 #endif
