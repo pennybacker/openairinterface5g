@@ -18,11 +18,83 @@
 #include <syscall.h>
 #include <time.h>
 #include <pthread.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "PHY/gpu_compat.h"
 #include "PHY/gpu_alloc.h"
 
 #include "nrLDPC_CUDA_shared_param.h"
 #include "nrLDPC_coding_cuda_ctx.h"
+#include "nrLDPC_shm_protocol.h"
+
+static int g_ldpc_use_daemon = 0;
+static int g_ldpc_shm_fd = -1;
+static LdpcShmRegion *g_ldpc_shm_region = NULL;
+static int g_ldpc_shm_slot = -1;
+static pthread_mutex_t g_ldpc_daemon_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+int nrLDPC_cuda_using_daemon(void)
+{
+  return g_ldpc_use_daemon;
+}
+
+int nrLDPC_daemon_try_attach(void)
+{
+  if (g_ldpc_use_daemon) return 1;
+  int fd = shm_open(LDPC_SHM_NAME, O_RDWR, 0);
+  if (fd < 0) return 0;
+  void *ptr = mmap(NULL, sizeof(LdpcShmRegion), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (ptr == MAP_FAILED) {
+    close(fd);
+    return 0;
+  }
+  LdpcShmRegion *reg = (LdpcShmRegion *)ptr;
+  if (reg->magic != LDPC_SHM_MAGIC || reg->version != LDPC_SHM_VERSION ||
+      __atomic_load_n(&reg->running, __ATOMIC_ACQUIRE) == 0U) {
+    munmap(ptr, sizeof(LdpcShmRegion));
+    close(fd);
+    return 0;
+  }
+  int slot = -1;
+  uint32_t my_pid = (uint32_t)getpid();
+  for (int i = 0; i < LDPC_SHM_MAX_UES; ++i) {
+    uint32_t expected = LDPC_SLOT_FREE;
+    if (__atomic_compare_exchange_n(&reg->slots[i].state, &expected, LDPC_SLOT_IDLE, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      reg->slots[i].pid = my_pid;
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    munmap(ptr, sizeof(LdpcShmRegion));
+    close(fd);
+    return 0;
+  }
+  g_ldpc_shm_fd = fd;
+  g_ldpc_shm_region = reg;
+  g_ldpc_shm_slot = slot;
+  g_ldpc_use_daemon = 1;
+  LOG_I(NR_PHY, "[LDPC_CUDA] Connected to shared GPU daemon %s (slot %d, zero per-UE GPU context)\n",
+        LDPC_SHM_NAME, slot);
+  return 1;
+}
+
+int nrLDPC_daemon_can_decode(const nrLDPC_TB_decoding_parameters_t *tbp)
+{
+  if (!g_ldpc_use_daemon) return 0;
+  if (tbp->BG != 1 || tbp->Z < 128) return 0;
+  if (tbp->C <= 0 || tbp->C > LDPC_SHM_MAX_C) return 0;
+  if (tbp->harq_unique_pid >= LDPC_SHM_MAX_HARQ) return 0;
+  uint32_t total_llrs = (uint32_t)(tbp->first_rE2 * tbp->E + (tbp->C - tbp->first_rE2) * tbp->E2);
+  uint32_t out_bytes = (uint32_t)tbp->C * ((uint32_t)tbp->K >> 3);
+  if (total_llrs == 0 || total_llrs > LDPC_SHM_MAX_LLR || out_bytes == 0 || out_bytes > LDPC_SHM_MAX_OUT_BYTES) {
+    return 0;
+  }
+  return 1;
+}
 
 // #define gNB_DEBUG_TRACE
 
@@ -67,6 +139,78 @@ void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *segs)
 {
   // arg points to RDATA array (nrLDPC_decoding_parameters_t *RDATA)
   DevAssert(segs != NULL);
+
+  if (g_ldpc_use_daemon) {
+    const int C = segs->C;
+    const int Z = segs->Z;
+    const int K = segs->K;
+    const int Kprime = K - segs->F;
+    const uint32_t total_llrs = (uint32_t)(segs->first_rE2 * segs->E + (C - segs->first_rE2) * segs->E2);
+    const uint32_t out_bytes = (uint32_t)C * ((uint32_t)K >> 3);
+
+    pthread_mutex_lock(&g_ldpc_daemon_mutex);
+    *segs->processedSegments = 0;
+
+    LdpcShmUeSlot *slot = &g_ldpc_shm_region->slots[g_ldpc_shm_slot];
+    slot->BG = segs->BG;
+    slot->R = segs->R;
+    slot->Qm = segs->Qm;
+    slot->rv_index = segs->rv_index;
+    slot->d_to_be_cleared = segs->d_to_be_cleared;
+    slot->max_iter = segs->max_ldpc_iterations;
+    slot->Z = (uint16_t)Z;
+    slot->C = (uint16_t)C;
+    slot->harq_pid = (uint16_t)segs->harq_unique_pid;
+    slot->K = (uint32_t)K;
+    slot->F = (uint32_t)segs->F;
+    slot->Kprime = (uint32_t)Kprime;
+    slot->E1 = (uint32_t)segs->E;
+    slot->E2 = (uint32_t)segs->E2;
+    slot->r_firstE2 = (uint32_t)segs->first_rE2;
+    slot->tbslbrm = segs->tbslbrm;
+    slot->total_llrs = total_llrs;
+    slot->out_bytes = out_bytes;
+    memcpy(slot->llrs, segs->llr, (size_t)total_llrs * sizeof(int16_t));
+
+    uint32_t futex_seq = __atomic_load_n(&slot->done_futex, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&slot->state, LDPC_SLOT_SUBMITTED, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_ldpc_shm_region->doorbell, 1U, __ATOMIC_ACQ_REL);
+    ldpc_futex_wake_one(&g_ldpc_shm_region->doorbell);
+
+    while (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != LDPC_SLOT_DONE) {
+      if (__atomic_load_n(&g_ldpc_shm_region->running, __ATOMIC_ACQUIRE) == 0U) {
+        slot->status = -1;
+        break;
+      }
+      ldpc_futex_wait(&slot->done_futex, futex_seq, 5000000L);
+    }
+
+    int ok = (slot->status == 0);
+    if (ok) {
+      memcpy(segs->c, slot->out_bits, out_bytes);
+      int crc_type = crcType(C, segs->A);
+      int len_crc = lenWithCrc(C, segs->A);
+      for (int r = 0; r < C; ++r) {
+        if (!check_crc((uint8_t *)(segs->c + (r * (K >> 3))), len_crc, crc_type)) {
+          ok = 0;
+          break;
+        }
+      }
+    }
+    __atomic_store_n(&slot->state, LDPC_SLOT_IDLE, __ATOMIC_RELEASE);
+
+    if (ok) {
+      *segs->processedSegments = C;
+      for (int r = 0; r < C; r++)
+        segs->decodeSuccess[r] = true;
+    } else {
+      memset(segs->c, 0, out_bytes);
+      for (int r = 0; r < C; r++)
+        segs->decodeSuccess[r] = false;
+    }
+    pthread_mutex_unlock(&g_ldpc_daemon_mutex);
+    return;
+  }
 
   // use seg0 as canonical
   const int C = segs->C;
@@ -262,6 +406,9 @@ extern void cuda_support_init();
 
 int32_t nrLDPC_coding_init_cuda(int max_num_pxsch)
 {
+  if (nrLDPC_daemon_try_attach()) {
+    return 0;
+  }
   cuda_support_init();
 
   LDPCinit_cuda();
@@ -274,6 +421,19 @@ void LDPCshutdown_cuda(void);
 
 int32_t nrLDPC_coding_shutdown_cuda(void)
 {
+  if (g_ldpc_use_daemon) {
+    if (g_ldpc_shm_region && g_ldpc_shm_slot >= 0) {
+      g_ldpc_shm_region->slots[g_ldpc_shm_slot].pid = 0;
+      __atomic_store_n(&g_ldpc_shm_region->slots[g_ldpc_shm_slot].state, LDPC_SLOT_FREE, __ATOMIC_RELEASE);
+      munmap(g_ldpc_shm_region, sizeof(LdpcShmRegion));
+    }
+    if (g_ldpc_shm_fd >= 0) close(g_ldpc_shm_fd);
+    g_ldpc_shm_region = NULL;
+    g_ldpc_shm_fd = -1;
+    g_ldpc_shm_slot = -1;
+    g_ldpc_use_daemon = 0;
+    return 0;
+  }
   ldpc_cuda_ctx_shutdown(); // before LDPCshutdown_cuda(), which destroys the decoder streams
   LDPCshutdown_cuda();
   return 0;

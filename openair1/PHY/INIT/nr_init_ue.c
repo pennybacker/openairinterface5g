@@ -373,7 +373,9 @@ void free_nr_ue_dl_harq(NR_DL_UE_HARQ_t harq_list[2][NR_MAX_HARQ_PROCESSES], int
   for (int j=0; j < 2; j++) {
     for (int i = 0; i < number_of_processes; i++) {
 #ifdef LDPC_CUDA
-      gpuFreeHost(harq_list[j][i].c);
+      gpu_host_free_compat(harq_list[j][i].c);
+#else
+      free_and_zero(harq_list[j][i].c);
 #endif
       free_and_zero(harq_list[j][i].d);
       int ret = pthread_mutex_destroy(&harq_list[j][i].abort_decode.mutex_failure);
@@ -397,7 +399,7 @@ void free_nr_ue_ul_harq(NR_UL_UE_HARQ_t harq_list[NR_MAX_HARQ_PROCESSES], int nu
 #ifdef LDPC_CUDA
     {
       // nr_init_ul_harq_processes() makes single allocation(!)
-      gpuFreeHost(harq_list[i].c[0]);
+      gpu_host_free_compat(harq_list[i].c[0]);
     }
 #else
     for (int r = 0; r < a_segments; r++) {
@@ -421,7 +423,7 @@ void free_nr_ue_pdsch_buffers(pdsch_scratch_t *buffers, int num_actors)
     for (int c = 0; c < 2; c++) {
 #ifdef LDPC_CUDA
       // llr_dev[c] is the device alias of llr[c], not a separate allocation
-      gpuFreeHost(buffers[i].llr[c]);
+      gpu_host_free_compat(buffers[i].llr[c]);
 #else
       free_and_zero(buffers[i].llr[c]);
 #endif
