@@ -8,11 +8,13 @@
 #include "PHY/gpu_compat.h"
 #include "nrPolar_shm_protocol.h"
 #include "PHY/gold.h"
+#include "PHY/oai_oru_fd_shm.h"
 #include "openair1/PHY/CODING/nrLDPC_decoder/nrLDPC_types.h"
 #include "nrLDPC_CUDA_shared_param.h"
 #include "nrLDPC_shm_protocol.h"
 
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -934,6 +936,337 @@ static void ldpc_worker_main(std::string ldpc_shm_name)
   shm_unlink(ldpc_shm_name.c_str());
 }
 
+// ============================================================================
+// Batched GPU Frequency-Domain Per-UE Channel Emulation (/oai_oru_fd)
+// ============================================================================
+
+#define CHANMOD_NUM_TAPS 12
+#define CHANMOD_REF_SIG_RMS 936.0f  // Calibrated RE complex RMS of OCUDU 7.2x DL grid
+
+struct ChanmodTdlProfile {
+  float delay_norm[CHANMOD_NUM_TAPS];
+  float amp[CHANMOD_NUM_TAPS];
+};
+
+__constant__ ChanmodTdlProfile c_tdl_profiles[3];
+
+static void init_tdl_profiles_gpu(void)
+{
+  // 3GPP TR 38.901 Tables 7.7.2-1/2/3 (12 dominant taps each, normalized to unit total power)
+  static const float d_a[CHANMOD_NUM_TAPS] = {0.0000f, 0.3819f, 0.4025f, 0.5868f, 0.4610f, 0.5375f,
+                                              0.6708f, 0.5750f, 0.7618f, 1.5375f, 1.8978f, 2.2242f};
+  static const float p_a[CHANMOD_NUM_TAPS] = {-13.4f, 0.0f, -2.2f, -4.0f, -6.0f, -8.2f,
+                                              -9.9f, -10.5f, -7.5f, -15.9f, -6.6f, -16.7f};
+  static const float d_b[CHANMOD_NUM_TAPS] = {0.0000f, 0.1072f, 0.2155f, 0.2095f, 0.2870f, 0.2986f,
+                                              0.3752f, 0.5055f, 0.3681f, 0.3697f, 0.5700f, 0.5283f};
+  static const float p_b[CHANMOD_NUM_TAPS] = {0.0f, -2.2f, -4.0f, -3.2f, -9.8f, -1.2f,
+                                              -3.4f, -5.2f, -7.6f, -3.0f, -8.9f, -9.0f};
+  static const float d_c[CHANMOD_NUM_TAPS] = {0.0000f, 0.2099f, 0.2219f, 0.2329f, 0.2176f, 0.6366f,
+                                              0.6448f, 0.6560f, 0.6584f, 0.7935f, 0.8213f, 0.9336f};
+  static const float p_c[CHANMOD_NUM_TAPS] = {-4.4f, -1.2f, -3.5f, -5.2f, -2.5f, 0.0f,
+                                              -2.2f, -3.9f, -7.4f, -7.1f, -10.7f, -11.1f};
+  const float *ds[3] = {d_a, d_b, d_c};
+  const float *ps[3] = {p_a, p_b, p_c};
+  ChanmodTdlProfile host_prof[3];
+  for (int m = 0; m < 3; ++m) {
+    float psum = 0.0f;
+    for (int t = 0; t < CHANMOD_NUM_TAPS; ++t) psum += powf(10.0f, ps[m][t] * 0.1f);
+    float inv_sqrt_p = 1.0f / sqrtf(psum);
+    for (int t = 0; t < CHANMOD_NUM_TAPS; ++t) {
+      host_prof[m].delay_norm[t] = ds[m][t];
+      host_prof[m].amp[t] = sqrtf(powf(10.0f, ps[m][t] * 0.1f)) * inv_sqrt_p;
+    }
+  }
+  cudaMemcpyToSymbol(c_tdl_profiles, host_prof, sizeof(host_prof));
+}
+
+static __device__ __forceinline__ uint32_t chanmod_hash(uint32_t x)
+{
+  x ^= x >> 16;
+  x *= 0x7feb352dU;
+  x ^= x >> 15;
+  x *= 0x846ca68bU;
+  x ^= x >> 16;
+  return x;
+}
+
+static __device__ __forceinline__ void chanmod_gauss2(uint32_t seed, uint32_t slot_lo, uint32_t sym_k,
+                                                      float &g0, float &g1)
+{
+  uint32_t h0 = chanmod_hash(seed ^ (slot_lo * 0x9e3779b9U) ^ (sym_k * 0x85ebca6bU));
+  uint32_t h1 = chanmod_hash(h0 ^ 0xc2b2ae35U);
+  float u1 = ((h0 >> 8) + 1.0f) * (1.0f / 16777217.0f);  // (0, 1)
+  float u2 = (h1 >> 8) * (1.0f / 16777216.0f);           // [0, 1)
+  float r = sqrtf(-2.0f * logf(u1));
+  float s, c;
+  sincosf(6.28318530718f * u2, &s, &c);
+  g0 = r * c;
+  g1 = r * s;
+}
+
+__global__ void fd_chanmod_dl_kernel(const oai_fd_c16_t *__restrict__ dl_raw,
+                                     oai_fd_shm_region_t *__restrict__ shm_dev,
+                                     const int *__restrict__ active_ids,
+                                     const oai_fd_chan_cfg_t *__restrict__ cfgs,
+                                     uint64_t abs_slot,
+                                     uint32_t u_idx,
+                                     uint16_t sym_mask,
+                                     uint32_t n_sc,
+                                     float scs_hz,
+                                     float sym_dur_s)
+{
+  const uint32_t a = blockIdx.x;
+  const uint32_t sym = blockIdx.y;
+  if ((sym_mask & (1U << sym)) == 0U) return;
+
+  const int ue_id = active_ids[a];
+  const oai_fd_chan_cfg_t cfg = cfgs[a];
+  const uint32_t model = cfg.chan_model;
+  const float pl_gain = (cfg.pathloss_db == 0.0f) ? 1.0f : powf(10.0f, -cfg.pathloss_db * 0.05f);
+  const float noise_std = (model == OAI_FD_CHAN_NONE)
+                              ? 0.0f
+                              : (CHANMOD_REF_SIG_RMS * pl_gain * powf(10.0f, -cfg.snr_db * 0.05f) * 0.70710678f);
+
+  __shared__ float s_tap_r[CHANMOD_NUM_TAPS];
+  __shared__ float s_tap_i[CHANMOD_NUM_TAPS];
+  __shared__ float s_tap_tau[CHANMOD_NUM_TAPS];
+
+  const bool is_tdl = (model >= OAI_FD_CHAN_TDL_A && model <= OAI_FD_CHAN_TDL_C);
+  if (is_tdl && threadIdx.x < CHANMOD_NUM_TAPS) {
+    const int t = threadIdx.x;
+    const int prof_idx = (int)(model - OAI_FD_CHAN_TDL_A);
+    const float amp = c_tdl_profiles[prof_idx].amp[t] * pl_gain;
+    const float tau = c_tdl_profiles[prof_idx].delay_norm[t] * cfg.delay_spread_ns * 1e-9f;
+    // Deterministic per-UE, per-tap initial phase & Jakes Doppler angle
+    uint32_t h_phi = chanmod_hash(cfg.rng_seed ^ (uint32_t)(t * 0x27d4eb2dU + 0x165667b1U));
+    uint32_t h_psi = chanmod_hash(cfg.rng_seed ^ 0x517cc1b7U);
+    float phi0 = (h_phi >> 8) * (6.28318530718f / 16777216.0f);
+    float psi = (h_psi >> 8) * (6.28318530718f / 16777216.0f);
+    float theta = 6.28318530718f * ((float)t + 0.5f) / (float)CHANMOD_NUM_TAPS + psi;
+    float time_s = (float)((abs_slot % 2000000ULL) * 14ULL + sym) * sym_dur_s;
+    float phase = phi0 + 6.28318530718f * cfg.doppler_hz * cosf(theta) * time_s;
+    float sp, cp;
+    sincosf(phase, &sp, &cp);
+    s_tap_r[t] = amp * cp;
+    s_tap_i[t] = amp * sp;
+    s_tap_tau[t] = tau;
+  }
+  __syncthreads();
+
+  const oai_fd_c16_t *raw_sym = dl_raw + (size_t)sym * OAI_FD_SHM_MAX_SC;
+  oai_fd_c16_t *out_sym = shm_dev->ues[ue_id].dl_grid[u_idx][sym];
+  const float half_sc = 0.5f * (float)n_sc;
+  const uint32_t slot_lo = (uint32_t)abs_slot;
+
+  for (uint32_t k = threadIdx.x; k < n_sc; k += blockDim.x) {
+    float xr = (float)raw_sym[k].r;
+    float xi = (float)raw_sym[k].i;
+    float yr, yi;
+
+    if (is_tdl) {
+      float hr = 0.0f, hi = 0.0f;
+      float df = ((float)k - half_sc) * scs_hz;
+      #pragma unroll
+      for (int t = 0; t < CHANMOD_NUM_TAPS; ++t) {
+        float ang = -6.28318530718f * df * s_tap_tau[t];
+        float s, c;
+        sincosf(ang, &s, &c);
+        hr += s_tap_r[t] * c - s_tap_i[t] * s;
+        hi += s_tap_r[t] * s + s_tap_i[t] * c;
+      }
+      yr = hr * xr - hi * xi;
+      yi = hr * xi + hi * xr;
+    } else {
+      yr = pl_gain * xr;
+      yi = pl_gain * xi;
+    }
+
+    if (noise_std > 0.0f) {
+      float g0, g1;
+      chanmod_gauss2(cfg.rng_seed, slot_lo, (sym << 16) | k, g0, g1);
+      yr += noise_std * g0;
+      yi += noise_std * g1;
+    }
+
+    out_sym[k].r = clamp_i16(__float2int_rn(yr));
+    out_sym[k].i = clamp_i16(__float2int_rn(yi));
+  }
+}
+
+static void chanmod_worker_main(void)
+{
+  init_tdl_profiles_gpu();
+
+  gpuStream_t stream = nullptr;
+  int *h_active_ids = nullptr, *d_active_ids = nullptr;
+  oai_fd_chan_cfg_t *h_cfgs = nullptr, *d_cfgs = nullptr;
+
+  gpuError_t err = gpuStreamCreateWithFlags(&stream, gpuStreamNonBlocking);
+  if (err == gpuSuccess) err = gpuHostAlloc((void **)&h_active_ids, OAI_FD_SHM_MAX_UES * sizeof(int), gpuHostAllocMapped);
+  if (err == gpuSuccess) err = gpuHostGetDevicePointer((void **)&d_active_ids, h_active_ids, 0);
+  if (err == gpuSuccess) err = gpuHostAlloc((void **)&h_cfgs, OAI_FD_SHM_MAX_UES * sizeof(oai_fd_chan_cfg_t), gpuHostAllocMapped);
+  if (err == gpuSuccess) err = gpuHostGetDevicePointer((void **)&d_cfgs, h_cfgs, 0);
+  if (err != gpuSuccess) {
+    fprintf(stderr, "[CHANMOD] GPU alloc failed: %s\n", gpuGetErrorString(err));
+    return;
+  }
+
+  while (!g_stop) {
+    int fd = shm_open(OAI_FD_SHM_NAME, O_RDWR, 0);
+    if (fd < 0) {
+      usleep(100000);
+      continue;
+    }
+    void *ptr = mmap(nullptr, sizeof(oai_fd_shm_region_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+      close(fd);
+      usleep(100000);
+      continue;
+    }
+    auto *shm = static_cast<oai_fd_shm_region_t *>(ptr);
+    if (shm->magic != OAI_FD_SHM_MAGIC || shm->version != OAI_FD_SHM_VERSION ||
+        __atomic_load_n(&shm->running, __ATOMIC_ACQUIRE) != 1U) {
+      munmap(shm, sizeof(oai_fd_shm_region_t));
+      close(fd);
+      usleep(100000);
+      continue;
+    }
+
+    // Zero-copy map POSIX SHM directly into GPU address space (eliminates 4+ MB/slot CPU scatter!)
+    oai_fd_shm_region_t *shm_dev = nullptr;
+    cudaError_t reg_err = cudaHostRegister(shm, sizeof(oai_fd_shm_region_t), cudaHostRegisterMapped);
+    if (reg_err == cudaSuccess) {
+      reg_err = cudaHostGetDevicePointer((void **)&shm_dev, shm, 0);
+    }
+    if (reg_err != cudaSuccess) {
+      fprintf(stderr, "[CHANMOD] cudaHostRegister(%s) failed: %s\n", OAI_FD_SHM_NAME, cudaGetErrorString(reg_err));
+      munmap(shm, sizeof(oai_fd_shm_region_t));
+      close(fd);
+      usleep(500000);
+      continue;
+    }
+
+    __atomic_store_n(&shm->chanmod_daemon_ready, 1U, __ATOMIC_RELEASE);
+    fprintf(stdout, "[CHANMOD] Attached zero-copy to %s (n_sc=%u, chanmod_enabled=%u)\n",
+            OAI_FD_SHM_NAME, shm->n_sc_dl, shm->chanmod_enabled);
+    fflush(stdout);
+
+    uint64_t last_slot = __atomic_load_n(&shm->dl_raw_abs_slot, __ATOMIC_ACQUIRE);
+    uint64_t stat_slots = 0, stat_ues_sum = 0, stat_gpu_ns = 0, stat_tot_ns = 0;
+    auto last_stat = std::chrono::steady_clock::now();
+
+    while (!g_stop && __atomic_load_n(&shm->running, __ATOMIC_ACQUIRE) == 1U) {
+      uint64_t raw_slot = __atomic_load_n(&shm->dl_raw_abs_slot, __ATOMIC_ACQUIRE);
+      if (raw_slot <= last_slot) {
+        uint32_t seq = __atomic_load_n(&shm->chanmod_doorbell, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&shm->chanmod_sleeping, 1U, __ATOMIC_SEQ_CST);
+        raw_slot = __atomic_load_n(&shm->dl_raw_abs_slot, __ATOMIC_SEQ_CST);
+        if (raw_slot <= last_slot && !g_stop && __atomic_load_n(&shm->running, __ATOMIC_ACQUIRE) == 1U) {
+          oai_fd_futex_wait(&shm->chanmod_doorbell, seq, 5000000L);
+          struct stat st_buf;
+          if (fstat(fd, &st_buf) == 0 && st_buf.st_nlink == 0) {
+            __atomic_store_n(&shm->chanmod_sleeping, 0U, __ATOMIC_RELEASE);
+            break;  // nr-oru recreated /oai_oru_fd after ungraceful exit; re-attach
+          }
+        }
+        __atomic_store_n(&shm->chanmod_sleeping, 0U, __ATOMIC_RELEASE);
+        continue;
+      }
+
+      auto t0 = std::chrono::steady_clock::now();
+      last_slot = raw_slot;
+      const uint32_t r_idx = (uint32_t)(raw_slot % OAI_FD_SHM_DL_RING_SLOTS);
+      const uint32_t u_idx = (uint32_t)(raw_slot % OAI_FD_SHM_UE_DL_SLOTS);
+      const uint16_t sym_mask = (shm->dl_slot_abs[r_idx] == raw_slot)
+                                    ? __atomic_load_n(&shm->dl_sym_mask[r_idx], __ATOMIC_ACQUIRE)
+                                    : 0U;
+
+      int num_active = 0;
+      if (sym_mask != 0U) {
+        for (int u = 0; u < OAI_FD_SHM_MAX_UES; ++u) {
+          if (__atomic_load_n(&shm->ues[u].state, __ATOMIC_ACQUIRE) == OAI_FD_UE_ACTIVE) {
+            h_active_ids[num_active] = u;
+            h_cfgs[num_active] = shm->ues[u].chan;
+            num_active++;
+          }
+        }
+      }
+
+      if (num_active > 0) {
+        auto tg0 = std::chrono::steady_clock::now();
+        const uint32_t n_sc = shm->n_sc_dl;
+        const float scs_hz = (shm->slots_per_frame == 20) ? 30000.0f : 15000.0f;
+        const float sym_dur_s = 0.01f / (float)(shm->slots_per_frame * OAI_FD_SHM_SYMS_PER_SLOT);
+        dim3 grid((uint32_t)num_active, OAI_FD_SHM_SYMS_PER_SLOT);
+        fd_chanmod_dl_kernel<<<grid, 256, 0, stream>>>(
+            &shm_dev->dl_grid[r_idx][0][0], shm_dev, d_active_ids, d_cfgs,
+            raw_slot, u_idx, sym_mask, n_sc, scs_hz, sym_dur_s);
+        gpuStreamSynchronize(stream);
+        auto tg1 = std::chrono::steady_clock::now();
+        stat_gpu_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(tg1 - tg0).count();
+
+        for (int a = 0; a < num_active; ++a) {
+          oai_fd_ue_slot_t *us = &shm->ues[h_active_ids[a]];
+          us->dl_abs_slot[u_idx] = raw_slot;
+          __atomic_store_n(&us->dl_sym_mask[u_idx], sym_mask, __ATOMIC_RELEASE);
+        }
+        stat_slots++;
+        stat_ues_sum += (uint64_t)num_active;
+      }
+
+      // Publish faded slot to all UEs and wake them
+      __atomic_store_n(&shm->dl_pub_abs_slot, raw_slot, __ATOMIC_RELEASE);
+      __atomic_fetch_add(&shm->dl_futex, 1U, __ATOMIC_ACQ_REL);
+      oai_fd_futex_wake_all(&shm->dl_futex);
+
+      auto t1 = std::chrono::steady_clock::now();
+      uint64_t dt_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+      if (num_active > 0) {
+        stat_tot_ns += dt_ns;
+        shm->chanmod_batches++;
+        shm->chanmod_last_ns = dt_ns;
+      }
+
+      if (std::chrono::duration_cast<std::chrono::seconds>(t1 - last_stat).count() >= 10) {
+        // Reap any SIGKILLed UE slots so GPU doesn't waste work on dead UEs
+        for (int u = 0; u < OAI_FD_SHM_MAX_UES; ++u) {
+          uint32_t st = __atomic_load_n(&shm->ues[u].state, __ATOMIC_ACQUIRE);
+          if (st == OAI_FD_UE_ACTIVE) {
+            pid_t p = (pid_t)shm->ues[u].pid;
+            if (p > 0 && kill(p, 0) != 0 && errno == ESRCH) {
+              __atomic_compare_exchange_n(&shm->ues[u].state, &st, OAI_FD_UE_FREE, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            }
+          }
+        }
+        if (stat_slots > 0) {
+          fprintf(stdout, "[CHANMOD] %lu DL slots, avg %.1f active UEs, avg_gpu=%.1f us, avg_total=%.1f us\n",
+                  (unsigned long)stat_slots, (double)stat_ues_sum / (double)stat_slots,
+                  (double)stat_gpu_ns / (double)stat_slots / 1000.0,
+                  (double)stat_tot_ns / (double)stat_slots / 1000.0);
+          fflush(stdout);
+        }
+        stat_slots = stat_ues_sum = stat_gpu_ns = stat_tot_ns = 0;
+        last_stat = t1;
+      }
+    }
+
+    __atomic_store_n(&shm->chanmod_daemon_ready, 0U, __ATOMIC_RELEASE);
+    cudaHostUnregister(shm);
+    munmap(shm, sizeof(oai_fd_shm_region_t));
+    close(fd);
+    if (!g_stop) {
+      fprintf(stdout, "[CHANMOD] Detached from %s, waiting for nr-oru...\n", OAI_FD_SHM_NAME);
+      fflush(stdout);
+      usleep(100000);
+    }
+  }
+
+  gpuStreamDestroy(stream);
+  gpuFreeHost(h_active_ids);
+  gpuFreeHost(h_cfgs);
+}
+
 int main(int argc, char **argv)
 {
   std::string shm_name = POLAR_SHM_NAME;
@@ -1027,8 +1360,9 @@ int main(int argc, char **argv)
           sizeof(PolarShmRegion) / (1024.0 * 1024.0), NBUF);
   fflush(stdout);
 
-  // Start companion PDSCH LDPC worker thread sharing this CUDA/HIP context
+  // Start companion PDSCH LDPC and FD channel emulation worker threads sharing this CUDA/HIP context
   std::thread ldpc_thread(ldpc_worker_main, std::string(LDPC_SHM_NAME));
+  std::thread chanmod_thread(chanmod_worker_main);
 
   uint32_t synced_params = 0;
   bool fep_synced = false;
@@ -1352,6 +1686,7 @@ int main(int argc, char **argv)
   polar_futex_wake_one(&waker_doorbell);
   if (waker_thread.joinable()) waker_thread.join();
   if (ldpc_thread.joinable()) ldpc_thread.join();
+  if (chanmod_thread.joinable()) chanmod_thread.join();
   for (int b = 0; b < NBUF; ++b) {
     if (__atomic_load_n(&buf_state[b], __ATOMIC_ACQUIRE) == 1U) gpuStreamSynchronize(stream[b]);
     polar_event_destroy(done_ev[b]);
