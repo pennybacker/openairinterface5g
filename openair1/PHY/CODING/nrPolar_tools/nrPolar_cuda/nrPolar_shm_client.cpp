@@ -241,7 +241,7 @@ int32_t polar_cuda_register_fep_impl(uint16_t ofdm_symbol_size,
 {
   if (!g_state.initialized) return -1;
   if (ofdm_symbol_size != 768 && ofdm_symbol_size != 512 && ofdm_symbol_size != 1024 &&
-      ofdm_symbol_size != 1536 && ofdm_symbol_size != 2048) {
+      ofdm_symbol_size != 1536 && ofdm_symbol_size != 2048 && ofdm_symbol_size != 4096) {
     return -1;
   }
   uint32_t nbins = (uint32_t)n_rb_dl * 12U;

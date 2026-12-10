@@ -1074,6 +1074,9 @@ void receive_prach(ORU_t *oru, int frame, int slot, int symbol, int prach_symbol
         }
       }
     }
+    for (int aarx = 1; aarx < ru->nb_rx; aarx++) {
+      memcpy(rxdataF[aarx], rxdataF[0], (size_t)OAI_FD_SHM_PRACH_LEN * sizeof(c16_t));
+    }
   } else {
     rx_nr_prach_ru_rep(&oru->prach_item,
                        ru->common.rxdata,
@@ -1281,6 +1284,10 @@ static void ul_fft_pool_task(void *args)
         out[k].r = fd_sat16((int32_t)out[k].r + (int32_t)src[k].r);
         out[k].i = fd_sat16((int32_t)out[k].i + (int32_t)src[k].i);
       }
+    }
+    for (int a = 1; a < nb_rx; a++) {
+      if (used[a])
+        memcpy(&item->ant_fft[a * n], out, (size_t)n_sc * sizeof(c16_t));
     }
   } else {
     for (int a = 0; a < nb_rx; a++) {

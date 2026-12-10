@@ -28,7 +28,7 @@ extern "C" {
 #define OAI_FD_SHM_UE_DL_SLOTS   8    /* 4 ms per-UE faded DL ring (when chanmod_enabled) */
 #define OAI_FD_SHM_UL_RING_SLOTS 8    /* 4 ms per-UE UL ring */
 #define OAI_FD_SHM_SYMS_PER_SLOT 14
-#define OAI_FD_SHM_MAX_SC        624  /* >= 51 PRB * 12 = 612, 16-byte aligned */
+#define OAI_FD_SHM_MAX_SC        3280 /* >= 273 PRB * 12 = 3276 (100 MHz), 16-byte aligned */
 #define OAI_FD_SHM_PRACH_LEN     139  /* Short PRACH format B4 */
 
 #define OAI_FD_UE_FREE           0U

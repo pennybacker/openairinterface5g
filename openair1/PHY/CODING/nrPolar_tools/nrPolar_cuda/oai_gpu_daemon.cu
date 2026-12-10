@@ -1090,9 +1090,9 @@ __global__ void fd_chanmod_dl_kernel(const oai_fd_c16_t *__restrict__ dl_raw,
   }
   __syncthreads();
 
-  const uint32_t half_n = (n_sc + 1U) >> 1;
-  const uint32_t k_start = chunk * half_n;
-  const uint32_t k_end = (chunk == 0) ? half_n : n_sc;
+  const uint32_t chunk_n = (n_sc + gridDim.y - 1U) / gridDim.y;
+  const uint32_t k_start = chunk * chunk_n;
+  const uint32_t k_end = (k_start + chunk_n < n_sc) ? (k_start + chunk_n) : n_sc;
   const float half_sc = 0.5f * (float)n_sc;
   const uint32_t slot_lo = (uint32_t)abs_slot;
 
@@ -1243,7 +1243,8 @@ static void chanmod_worker_main(void)
         const uint32_t n_sc = shm->n_sc_dl;
         const float scs_hz = (shm->slots_per_frame == 20) ? 30000.0f : 15000.0f;
         const float sym_dur_s = 0.01f / (float)(shm->slots_per_frame * OAI_FD_SHM_SYMS_PER_SLOT);
-        dim3 grid((uint32_t)num_active, 2U);
+        const uint32_t n_chunks = (n_sc + 511U) / 512U;
+        dim3 grid((uint32_t)num_active, n_chunks > 0U ? n_chunks : 1U);
         fd_chanmod_dl_kernel<<<grid, 256, 0, stream>>>(
             &shm_dev->dl_grid[r_idx][0][0], shm_dev, d_active_ids, d_cfgs,
             raw_slot, u_idx, sym_mask, n_sc, scs_hz, sym_dur_s);
