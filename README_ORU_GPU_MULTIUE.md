@@ -196,14 +196,25 @@ grep -E "CHANMOD|GPU_DAEMON" gpu.log | tail -n 10
 sudo pkill -INT -x nr-uesoftmodem 2>/dev/null || true
 sleep 1
 sudo pkill -9 -x nr-uesoftmodem 2>/dev/null || true
-sudo pkill -INT -x oai_gpu_daemon nr-oru gnb 2>/dev/null || true
+sudo pkill -INT -x "oai_gpu_daemon|nr-oru|gnb" 2>/dev/null || true
 sleep 1
-sudo pkill -9 -x oai_gpu_daemon nr-oru gnb 2>/dev/null || true
+sudo pkill -9 -x "oai_gpu_daemon|nr-oru|gnb" 2>/dev/null || true
 ```
+
+### 5.5 Wider Bandwidths (20–100 MHz) & Multi-Antenna O-RU (`1T1R`–`4T4R`)
+- `/dev/shm/oai_oru_fd` supports up to **100 MHz** (`273` PRBs, `OAI_FD_SHM_MAX_SC = 3280`, `N_fft = 4096`) and `1T1R` / `2T2R` / `4T4R` O-RU eAxC streams.
+- When changing bandwidth (`channel_bandwidth_MHz` in `gnb_ofh.yml`, `tx_bw`/`rx_bw` in `oru.conf`, `-r` on `nr-uesoftmodem`), compute `--ssb` directly from `gnb`'s `dl_ssb_arfcn` log line (for `dl_arfcn = 640000`, `scs = 30 kHz`):
+  ```bash
+  SSB_SC=$(( (dl_ssb_arfcn - 640000) / 2 + N_RB * 6 - 120 ))
+  ```
+  Reference n78 (`3600 MHz`) values: `20 MHz` (`-r 51 --ssb 10`), `40 MHz` (`-r 106 --ssb 4`), `60 MHz` (`-r 162 --ssb 148`), `80 MHz` (`-r 217 --ssb 190`), `100 MHz` (`-r 273 --ssb 190`).
+- For `2T2R` / `4T4R` O-RU: set `nof_antennas_dl`/`nof_antennas_ul` in `gnb_ofh.yml`, `nb_tx`/`nb_rx` and `prach_eaxc_offset` (`2` or `4`) in `oru.conf`, and `dl_port_id`/`ul_port_id`/`prach_port_id` (`[0,1]`/`[2,3]` for 2T2R; `[0,1,2,3]`/`[4,5,6,7]` for 4T4R).
 
 ---
 
 ## 6. Reference Scaling Results (DGX Spark, Per-UE GPU TDL-A/B/C + Doppler + AWGN)
+
+### 6.1 UE Count Scaling (`20 MHz`, `1T1R`, `K=8`)
 
 | Tier | Config | Attached | UE CPU/UE | UE RSS/UE | GPU Util | `[CHANMOD]` GPU / Total | Host Idle |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -215,6 +226,36 @@ sudo pkill -9 -x oai_gpu_daemon nr-oru gnb 2>/dev/null || true
 | **384 UEs** | `K=8` (48 procs) | 322 / 384* | 1.80% | 22.5 MiB | 73% | 125.8 / 162.6 µs | 43.8% |
 
 *\*At 322+ UEs, the bottleneck shifts from OAI/GPU to OCUDU `gnb`'s FAPI/MAC scheduler (`Real-time failure in FAPI: Received late DL_TTI.request`).*
+
+### 6.2 Bandwidth Scaling (`64 UEs`, `K=4`, `1T1R`, `20 → 100 MHz`)
+
+| Bandwidth (PRB) | Attached | `gnb` CPU | `nr-oru` CPU | `nr-ue` CPU/UE | `nr-ue` RSS/UE | `gpu_daemon` | GPU Util | `[CHANMOD]` GPU / Total | Host Idle |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **20 MHz** (51) | **64/64** | 66.7% | 224.3% | 2.75% | 27.9 MiB | 62.1% | 27% | 26.4 / 38.2 µs | 82.9% |
+| **40 MHz** (106) | **64/64** | 72.3% | 228.4% | 3.01% | 39.0 MiB | 65.3% | 32% | 42.6 / 54.3 µs | 81.3% |
+| **60 MHz** (162) | **64/64** | 78.7% | 231.8% | 3.14% | 46.1 MiB | 69.8% | 36% | 62.4 / 74.1 µs | 79.7% |
+| **80 MHz** (217) | **64/64** | 83.8% | 235.4% | 3.36% | 61.3 MiB | 74.6% | 39% | 79.8 / 91.1 µs | 78.0% |
+| **100 MHz** (273) | **64/64** | 87.1% | 238.7% | 3.37% | 67.7 MiB | 76.9% | 43% | 99.9 / 111.4 µs | 73.4% |
+
+### 6.3 O-RU Antenna Scaling (`64 UEs`, `K=4`, `20 MHz`, 1T1R UEs)
+
+| O-RU Antennas | Attached | `gnb` CPU | `nr-oru` CPU | `nr-ue` CPU/UE | `gpu_daemon` | GPU Util | `[CHANMOD]` GPU / Total | Host Idle |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1T1R** | **64/64** | 66.7% | 224.3% | 2.75% | 62.1% | 27% | 26.4 / 38.2 µs | 82.9% |
+| **2T2R** | **64/64** | 73.0% | 229.9% | 2.83% | 60.1% | 26% | 26.3 / 39.0 µs | 81.6% |
+| **4T4R** | **64/64** | 83.9% | 234.6% | 2.80% | 58.7% | 23% | 26.5 / 38.9 µs | 81.6% |
+
+### 6.4 Active Data Plane Load (`64 Attached UEs`, `K=4`, `20 MHz`, `iperf3` TCP)
+
+| Direction | Active UEs | Aggregate Throughput | `gnb` CPU | `nr-ue` (64 UEs) | `gpu_daemon` | GPU Util | `[LDPC]` avg |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Idle | 0 | — | 65.9% | 173.2% | 59.6% | 25% | — |
+| DL TCP | 1 / 2 / 8 | 16.9 / 22.4 / **27.9 Mbps** | 79–86% | 182–192% | 89–103% | 44–50% | 144–168 µs |
+| DL TCP | 16 / 32 / 64 | 21.4 / 14.9 / 14.0 Mbps | 91–100% | 215–229% | 116–119% | 51–55% | 116–119 µs |
+| UL TCP | 2 / 8 / 16 | 13.9 / 19.5 / 27.7 Mbps | 79–85% | 173–194% | 58–60% | 29–32% | 117–126 µs |
+| UL TCP | 32 / 64 | 28.8 / **30.3 Mbps** | 87–88% | 207–217% | 60–63% | 32–34% | 115–120 µs |
+
+*Use `iperf3 -B <ue_ip> --bind-dev oaitun_ue<u>` to target individual UEs inside a multi-UE netns (`K > 1`).*
 
 ---
 
