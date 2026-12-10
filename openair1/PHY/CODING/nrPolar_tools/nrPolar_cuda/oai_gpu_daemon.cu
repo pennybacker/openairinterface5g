@@ -329,9 +329,11 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
 
   __shared__ int16_t s_ch_r[276];
   __shared__ int16_t s_ch_i[276];
+  __shared__ uint64_t s_rb_rx_pwr[276];
   __shared__ uint16_t s_active_rbs[276];
   __shared__ int s_num_active;
   __shared__ uint64_t s_pwr[256];
+  __shared__ uint64_t s_rx_pwr[256];
 
   // 1. Estimate channel per RB across 0 .. n_rb - 1 (exact CH_INTERP==0 + filt16a_1)
   const int coreset_sc0 = (task.bwp_start + task.rb_offset) * 12;
@@ -342,6 +344,7 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
 
   for (int rb = tid; rb < (int)task.n_rb; rb += blockDim.x) {
     int32_t sum_r = 0, sum_i = 0;
+    uint64_t rb_rx_pwr = 0;
     int k0 = coreset_sc0 + rb * 12 + 1;
     for (int p = 0; p < 3; ++p) {
       int gidx = pil_base + rb * 3 + p;
@@ -352,12 +355,14 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
       int32_t pi = (int32_t)mod_i[midx];
       int32_t xr = (int32_t)rxF[(k0 + p * 4) * 2];
       int32_t xi = (int32_t)rxF[(k0 + p * 4) * 2 + 1];
+      rb_rx_pwr += (uint64_t)(xr * xr + xi * xi);
       sum_r += (pr * xr - pi * xi) >> 15;
       sum_i += (pr * xi + pi * xr) >> 15;
     }
     // avg 3 pilots then multiply by filt16a_1 (16384 in Q15 => >> 1)
     s_ch_r[rb] = (int16_t)((sum_r / 3) >> 1);
     s_ch_i[rb] = (int16_t)((sum_i / 3) >> 1);
+    s_rb_rx_pwr[rb] = rb_rx_pwr;
   }
 
   // Build active RB list matching nr_pdcch_extract_rbs_single
@@ -378,17 +383,35 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
   // 2. Compute channel power average (nr_channel_level) -> log2_maxh
   const int num_active = s_num_active;
   uint64_t pwr = 0;
+  uint64_t rx_pwr = 0;
   for (int idx = tid; idx < num_active; idx += blockDim.x) {
     // Note: in nr_pdcch_extract_rbs_single, dl_ch0 advances by 12 per active RB (idx)
     int32_t hr = (int32_t)s_ch_r[idx];
     int32_t hi = (int32_t)s_ch_i[idx];
     pwr += (uint64_t)(hr * hr + hi * hi) * 9ULL;
+    rx_pwr += s_rb_rx_pwr[idx];
   }
   s_pwr[tid] = pwr;
+  s_rx_pwr[tid] = rx_pwr;
   __syncthreads();
   for (int off = 128; off > 0; off >>= 1) {
-    if (tid < off) s_pwr[tid] += s_pwr[tid + off];
+    if (tid < off) {
+      s_pwr[tid] += s_pwr[tid + off];
+      s_rx_pwr[tid] += s_rx_pwr[tid + off];
+    }
     __syncthreads();
+  }
+  int16_t *__restrict__ out = pdcch_llr + (size_t)task.llr_out_offset * 2U;
+  const int total_re = num_active * 9;
+  // Stage-1 DMRS coherence gate (computed over the exact same num_active RBs):
+  // Pure AWGN has 4*s_pwr[0] / s_rx_pwr[0] ~= 1.00; active PDCCH has ratio ~= 1.56..3.00.
+  // Threshold 4*s_pwr[0]*100 < 135*s_rx_pwr[0] (ratio < 1.35) safely gates empty CORESETs.
+  if (s_pwr[0] == 0ULL || (s_pwr[0] * 400ULL < s_rx_pwr[0] * 135ULL)) {
+    for (int i = tid; i < total_re; i += blockDim.x) {
+      out[i * 2] = 0;
+      out[i * 2 + 1] = 0;
+    }
+    return;
   }
   uint32_t avg = (task.n_rb > 0) ? (uint32_t)(s_pwr[0] / (uint64_t)(task.n_rb * 9U)) : 1U;
   int log2_avg = (avg == 0U) ? 0 : (32 - __clz(avg));
@@ -396,8 +419,6 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
 
   // 3. Channel compensation + QPSK LLR clipping [-32, 31]
   const int valid_re[9] = {0, 2, 3, 4, 6, 7, 8, 10, 11};
-  int16_t *__restrict__ out = pdcch_llr + (size_t)task.llr_out_offset * 2U;
-  const int total_re = num_active * 9;
   for (int i = tid; i < total_re; i += blockDim.x) {
     int idx = i / 9;
     int re_pos = valid_re[i - idx * 9];
@@ -458,6 +479,7 @@ __global__ void polar_daemon_fused_kernel(const int16_t *__restrict__ pdcch_llr,
   }
   polar_syncwarp();
 
+  uint32_t sum_abs = 0;
   if (E >= N) {
     for (int base = 0; base < E; base += N) {
       int end = (base + N < E) ? (base + N) : E;
@@ -465,6 +487,7 @@ __global__ void polar_daemon_fused_kernel(const int16_t *__restrict__ pdcch_llr,
         int reg = i / 18;
         int rem = i - reg * 18;
         int16_t v = base_llr[(size_t)desc->reg_llr_offset[reg] * 2U + rem];
+        sum_abs += (uint32_t)(v < 0 ? -v : v);
         if (gseq && ((gseq[i >> 5] >> (i & 31)) & 1U)) v = (int16_t)(-v);
         root_alpha[p->rmp[i]] = (int16_t)(root_alpha[p->rmp[i]] + v);
       }
@@ -475,10 +498,24 @@ __global__ void polar_daemon_fused_kernel(const int16_t *__restrict__ pdcch_llr,
       int reg = i / 18;
       int rem = i - reg * 18;
       int16_t v = base_llr[(size_t)desc->reg_llr_offset[reg] * 2U + rem];
+      sum_abs += (uint32_t)(v < 0 ? -v : v);
       if (gseq && ((gseq[i >> 5] >> (i & 31)) & 1U)) v = (int16_t)(-v);
       root_alpha[p->rmp[i]] = v;
     }
     polar_syncwarp();
+  }
+
+  // Stage-2 CCE LLR-energy gate: warp-reduce sum(|v|); skip Polar SC tree on empty CCEs (mean |LLR| < 3)
+  for (int off = 16; off > 0; off >>= 1) {
+    sum_abs += polar_shfl_down(sum_abs, off);
+  }
+  uint32_t total_abs = polar_shfl_bcast(sum_abs, 0);
+  if (total_abs < (uint32_t)(E * 3)) {
+    if (lane == 0) {
+      outs[cand_idx].payload = 0;
+      outs[cand_idx].crc_xor = 0xFFFFFFFFU;
+    }
+    return;
   }
 
   const int num_ops = p->num_ops;
@@ -1017,8 +1054,7 @@ __global__ void fd_chanmod_dl_kernel(const oai_fd_c16_t *__restrict__ dl_raw,
                                      float sym_dur_s)
 {
   const uint32_t a = blockIdx.x;
-  const uint32_t sym = blockIdx.y;
-  if ((sym_mask & (1U << sym)) == 0U) return;
+  const uint32_t chunk = blockIdx.y;  // 0 or 1: split subcarriers across 2 blocks/UE for high SM occupancy
 
   const int ue_id = active_ids[a];
   const oai_fd_chan_cfg_t cfg = cfgs[a];
@@ -1038,13 +1074,13 @@ __global__ void fd_chanmod_dl_kernel(const oai_fd_c16_t *__restrict__ dl_raw,
     const int prof_idx = (int)(model - OAI_FD_CHAN_TDL_A);
     const float amp = c_tdl_profiles[prof_idx].amp[t] * pl_gain;
     const float tau = c_tdl_profiles[prof_idx].delay_norm[t] * cfg.delay_spread_ns * 1e-9f;
-    // Deterministic per-UE, per-tap initial phase & Jakes Doppler angle
+    // Deterministic per-UE, per-tap initial phase & Jakes Doppler angle (evaluated once per slot at midpoint)
     uint32_t h_phi = chanmod_hash(cfg.rng_seed ^ (uint32_t)(t * 0x27d4eb2dU + 0x165667b1U));
     uint32_t h_psi = chanmod_hash(cfg.rng_seed ^ 0x517cc1b7U);
     float phi0 = (h_phi >> 8) * (6.28318530718f / 16777216.0f);
     float psi = (h_psi >> 8) * (6.28318530718f / 16777216.0f);
     float theta = 6.28318530718f * ((float)t + 0.5f) / (float)CHANMOD_NUM_TAPS + psi;
-    float time_s = (float)((abs_slot % 2000000ULL) * 14ULL + sym) * sym_dur_s;
+    float time_s = (float)((abs_slot % 2000000ULL) * 14ULL + 7ULL) * sym_dur_s;
     float phase = phi0 + 6.28318530718f * cfg.doppler_hz * cosf(theta) * time_s;
     float sp, cp;
     sincosf(phase, &sp, &cp);
@@ -1054,18 +1090,18 @@ __global__ void fd_chanmod_dl_kernel(const oai_fd_c16_t *__restrict__ dl_raw,
   }
   __syncthreads();
 
-  const oai_fd_c16_t *raw_sym = dl_raw + (size_t)sym * OAI_FD_SHM_MAX_SC;
-  oai_fd_c16_t *out_sym = shm_dev->ues[ue_id].dl_grid[u_idx][sym];
+  const uint32_t half_n = (n_sc + 1U) >> 1;
+  const uint32_t k_start = chunk * half_n;
+  const uint32_t k_end = (chunk == 0) ? half_n : n_sc;
   const float half_sc = 0.5f * (float)n_sc;
   const uint32_t slot_lo = (uint32_t)abs_slot;
 
-  for (uint32_t k = threadIdx.x; k < n_sc; k += blockDim.x) {
-    float xr = (float)raw_sym[k].r;
-    float xi = (float)raw_sym[k].i;
-    float yr, yi;
-
+  for (uint32_t k = k_start + threadIdx.x; k < k_end; k += blockDim.x) {
+    // Compute H_{u,k} ONCE per slot and reuse across all active OFDM symbols (14x fewer sincosf calls!)
+    float hr = pl_gain, hi = 0.0f;
     if (is_tdl) {
-      float hr = 0.0f, hi = 0.0f;
+      hr = 0.0f;
+      hi = 0.0f;
       float df = ((float)k - half_sc) * scs_hz;
       #pragma unroll
       for (int t = 0; t < CHANMOD_NUM_TAPS; ++t) {
@@ -1075,22 +1111,26 @@ __global__ void fd_chanmod_dl_kernel(const oai_fd_c16_t *__restrict__ dl_raw,
         hr += s_tap_r[t] * c - s_tap_i[t] * s;
         hi += s_tap_r[t] * s + s_tap_i[t] * c;
       }
-      yr = hr * xr - hi * xi;
-      yi = hr * xi + hi * xr;
-    } else {
-      yr = pl_gain * xr;
-      yi = pl_gain * xi;
     }
 
-    if (noise_std > 0.0f) {
-      float g0, g1;
-      chanmod_gauss2(cfg.rng_seed, slot_lo, (sym << 16) | k, g0, g1);
-      yr += noise_std * g0;
-      yi += noise_std * g1;
+    for (uint32_t sym = 0; sym < OAI_FD_SHM_SYMS_PER_SLOT; ++sym) {
+      if ((sym_mask & (1U << sym)) == 0U) continue;
+      const oai_fd_c16_t raw = dl_raw[(size_t)sym * OAI_FD_SHM_MAX_SC + k];
+      float xr = (float)raw.r;
+      float xi = (float)raw.i;
+      float yr = hr * xr - hi * xi;
+      float yi = hr * xi + hi * xr;
+      if (noise_std > 0.0f) {
+        float g0, g1;
+        chanmod_gauss2(cfg.rng_seed, slot_lo, (sym << 16) | k, g0, g1);
+        yr += noise_std * g0;
+        yi += noise_std * g1;
+      }
+      oai_fd_c16_t out_val;
+      out_val.r = clamp_i16(__float2int_rn(yr));
+      out_val.i = clamp_i16(__float2int_rn(yi));
+      shm_dev->ues[ue_id].dl_grid[u_idx][sym][k] = out_val;
     }
-
-    out_sym[k].r = clamp_i16(__float2int_rn(yr));
-    out_sym[k].i = clamp_i16(__float2int_rn(yi));
   }
 }
 
@@ -1203,7 +1243,7 @@ static void chanmod_worker_main(void)
         const uint32_t n_sc = shm->n_sc_dl;
         const float scs_hz = (shm->slots_per_frame == 20) ? 30000.0f : 15000.0f;
         const float sym_dur_s = 0.01f / (float)(shm->slots_per_frame * OAI_FD_SHM_SYMS_PER_SLOT);
-        dim3 grid((uint32_t)num_active, OAI_FD_SHM_SYMS_PER_SLOT);
+        dim3 grid((uint32_t)num_active, 2U);
         fd_chanmod_dl_kernel<<<grid, 256, 0, stream>>>(
             &shm_dev->dl_grid[r_idx][0][0], shm_dev, d_active_ids, d_cfgs,
             raw_slot, u_idx, sym_mask, n_sc, scs_hz, sym_dur_s);
