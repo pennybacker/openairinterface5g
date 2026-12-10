@@ -28,6 +28,9 @@ extern int32_t polar_cuda_register_fep_impl(uint16_t ofdm_symbol_size,
                                             const int16_t *timeshift_rotation);
 extern polar_fused_pdcch_req_t *polar_cuda_get_fused_buffer_impl(void);
 extern int32_t polar_cuda_decode_pdcch_fused_impl(void);
+extern polar_fused_pdcch_req_t *polar_cuda_get_fused_buffer_for_ue_impl(int ue_idx);
+extern int32_t polar_cuda_submit_pdcch_fused_async_impl(int ue_idx);
+extern int32_t polar_cuda_kick_and_wait_pdcch_group_impl(const int *ue_idxs, int count);
 
 int32_t nrPolar_coding_init(void)
 {
@@ -94,4 +97,19 @@ polar_fused_pdcch_req_t *nrPolar_coding_get_fused_buffer(void)
 int32_t nrPolar_coding_decode_pdcch_fused(void)
 {
   return polar_cuda_decode_pdcch_fused_impl();
+}
+
+polar_fused_pdcch_req_t *nrPolar_coding_get_fused_buffer_for_ue(int ue_idx)
+{
+  return polar_cuda_get_fused_buffer_for_ue_impl(ue_idx);
+}
+
+int32_t nrPolar_coding_submit_pdcch_fused_async(int ue_idx)
+{
+  return polar_cuda_submit_pdcch_fused_async_impl(ue_idx);
+}
+
+int32_t nrPolar_coding_kick_and_wait_pdcch_group(const int *ue_idxs, int count)
+{
+  return polar_cuda_kick_and_wait_pdcch_group_impl(ue_idxs, count);
 }

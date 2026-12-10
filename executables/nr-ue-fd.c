@@ -749,6 +749,13 @@ typedef struct {
 
 static fd_shm_group_t *g_fd_shm_group = NULL;
 
+extern __thread int g_pdcch_defer_ue_idx;
+extern __thread bool g_pdcch_deferred_ok;
+
+extern bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
+extern int nr_ue_pdcch_gpu_kick_and_wait(const int *ue_idxs, int count);
+extern void nr_ue_pdcch_gpu_complete(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
+
 static void *UE_fd_shm_group_thread(void *arg)
 {
   fd_shm_group_t *grp = (fd_shm_group_t *)arg;
@@ -843,6 +850,87 @@ static void *UE_fd_shm_group_thread(void *arg)
     base_proc.frame_tx = (int)(abs_frame_tx % MAX_FRAME_NUMBER);
     base_proc.hfn_rx = (int)(abs_frame_rx / MAX_FRAME_NUMBER);
     base_proc.hfn_tx = (int)(abs_frame_tx / MAX_FRAME_NUMBER);
+
+    if (num_dl_actors == 0 && num_ul_actors == 0 && num_ues > 1) {
+      // 2-phase pipelined multi-UE fast path:
+      // Pass 1: preprocess all active UEs and submit their PDCCH to GPU non-blocking
+      int pdcch_sub_ues[32];
+      int n_pdcch_sub = 0;
+      bool ue_active[MAX_NUM_NR_UE_INST];
+      bool ue_pdcch_sub[MAX_NUM_NR_UE_INST];
+      for (int u = 0; u < num_ues; u++) {
+        ue_active[u] = (absolute_slot >= ue_start_slot[u]);
+        ue_pdcch_sub[u] = false;
+        if (!ue_active[u])
+          continue;
+        fd_shm_ue_t *f = &grp->ues[u];
+        PHY_VARS_NR_UE *UE = f->UE;
+        f->cur_abs_slot = absolute_slot;
+
+        UE_nr_rxtx_proc_t cur_proc = base_proc;
+        if (UE->received_config_request) {
+          cur_proc.rx_slot_type = nr_ue_slot_select(&UE->nrUE_config, cur_proc.nr_slot_rx);
+          cur_proc.tx_slot_type = nr_ue_slot_select(&UE->nrUE_config, cur_proc.nr_slot_tx);
+        } else {
+          cur_proc.rx_slot_type = NR_DOWNLINK_SLOT;
+          cur_proc.tx_slot_type = NR_DOWNLINK_SLOT;
+        }
+        if (cur_proc.nr_slot_rx == 0)
+          nr_ue_rrc_timer_trigger(UE->Mod_id, cur_proc.hfn_rx, cur_proc.frame_rx, cur_proc.gNB_id);
+
+        nr_rxtx_thread_data_t *rxm = &inline_rxMsgs[u];
+        rxm->proc = cur_proc;
+        rxm->UE = UE;
+        rxm->phy_data.phy_pdcch_config.nb_search_space = 0;
+        rxm->phy_data.n_dlsch_codewords = 0;
+        rxm->phy_data.dlsch[0].active = false;
+        rxm->phy_data.dlsch[1].active = false;
+        rxm->phy_data.sl_rx_action = 0;
+        for (int c = 0; c < rxm->phy_data.num_csirs; c++)
+          rxm->phy_data.csirs_vars[c].active = false;
+        rxm->phy_data.num_csirs = 0;
+        rxm->phy_data.csiim_vars.active = false;
+        g_pdcch_defer_ue_idx = (u < 32 && n_pdcch_sub < 32) ? u : -1;
+        g_pdcch_deferred_ok = false;
+        UE_dl_preprocessing(UE, &rxm->proc, tx_wait_for_dlsch[u], &rxm->phy_data, &stats_printed[u], &sl_stats_printed[u]);
+        g_pdcch_defer_ue_idx = -1;
+
+        if (g_pdcch_deferred_ok) {
+          pdcch_sub_ues[n_pdcch_sub++] = u;
+          ue_pdcch_sub[u] = true;
+        }
+      }
+
+      // Single GPU doorbell + single wait for all K UEs in this process!
+      bool group_ok = (n_pdcch_sub == 0) || (nr_ue_pdcch_gpu_kick_and_wait(pdcch_sub_ues, n_pdcch_sub) == 0);
+
+      // Pass 2: complete PDCCH, run remaining DL (PBCH/PDSCH/CSI-RS), and run inline TX
+      for (int u = 0; u < num_ues; u++) {
+        if (!ue_active[u])
+          continue;
+        fd_shm_ue_t *f = &grp->ues[u];
+        PHY_VARS_NR_UE *UE = f->UE;
+        nr_rxtx_thread_data_t *rxm = &inline_rxMsgs[u];
+        if (ue_pdcch_sub[u] && group_ok) {
+          nr_ue_pdcch_gpu_complete(u, UE, &rxm->proc, &rxm->phy_data);
+        }
+        UE_dl_processing(rxm);
+
+        const int slot_tx = rxm->proc.nr_slot_tx;
+        nr_tx_thread_data_t inline_txMsg = {
+            .proc = rxm->proc,
+            .UE = UE,
+            .writeBlockSize = 0,
+            .next_barrier = NULL,
+            .absolute_deadline_us = 0,
+            .ul_actors = f->ul_actors,
+        };
+        processSlotTX(&inline_txMsg);
+        stream_status[u] = STREAM_STATUS_SYNCED;
+        tx_wait_for_dlsch[u][slot_tx] = 0;
+      }
+      continue;
+    }
 
     for (int u = 0; u < num_ues; u++) {
       if (absolute_slot < ue_start_slot[u])

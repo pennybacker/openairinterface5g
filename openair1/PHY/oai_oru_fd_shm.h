@@ -23,7 +23,7 @@ extern "C" {
 #define OAI_FD_SHM_MAGIC         0x4F414946U /* "OAIF" */
 #define OAI_FD_SHM_VERSION       1U
 
-#define OAI_FD_SHM_MAX_UES       192
+#define OAI_FD_SHM_MAX_UES       384
 #define OAI_FD_SHM_DL_RING_SLOTS 64   /* 32 ms at 30 kHz SCS */
 #define OAI_FD_SHM_UE_DL_SLOTS   8    /* 4 ms per-UE faded DL ring (when chanmod_enabled) */
 #define OAI_FD_SHM_UL_RING_SLOTS 8    /* 4 ms per-UE UL ring */

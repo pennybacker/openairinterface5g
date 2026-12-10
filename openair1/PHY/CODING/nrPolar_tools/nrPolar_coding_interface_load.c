@@ -19,6 +19,9 @@ int load_nrPolar_coding_interface(char *version, nrPolar_coding_interface_t *itf
       {.fname = "nrPolar_coding_register_fep"},
       {.fname = "nrPolar_coding_get_fused_buffer"},
       {.fname = "nrPolar_coding_decode_pdcch_fused"},
+      {.fname = "nrPolar_coding_get_fused_buffer_for_ue"},
+      {.fname = "nrPolar_coding_submit_pdcch_fused_async"},
+      {.fname = "nrPolar_coding_kick_and_wait_pdcch_group"},
   };
 
   int ret = load_module_version_shlib(libname, version, shlib_fdesc, sizeofArray(shlib_fdesc), NULL);
@@ -33,6 +36,9 @@ int load_nrPolar_coding_interface(char *version, nrPolar_coding_interface_t *itf
   itf->nrPolar_coding_register_fep = (nrPolar_coding_register_fep_t *)shlib_fdesc[3].fptr;
   itf->nrPolar_coding_get_fused_buffer = (nrPolar_coding_get_fused_buffer_t *)shlib_fdesc[4].fptr;
   itf->nrPolar_coding_decode_pdcch_fused = (nrPolar_coding_decode_pdcch_fused_t *)shlib_fdesc[5].fptr;
+  itf->nrPolar_coding_get_fused_buffer_for_ue = (nrPolar_coding_get_fused_buffer_for_ue_t *)shlib_fdesc[6].fptr;
+  itf->nrPolar_coding_submit_pdcch_fused_async = (nrPolar_coding_submit_pdcch_fused_async_t *)shlib_fdesc[7].fptr;
+  itf->nrPolar_coding_kick_and_wait_pdcch_group = (nrPolar_coding_kick_and_wait_pdcch_group_t *)shlib_fdesc[8].fptr;
 
   if (itf->nrPolar_coding_init() != 0) {
     LOG_W(PHY, "Failed to initialize Polar GPU offload library, falling back to CPU\n");

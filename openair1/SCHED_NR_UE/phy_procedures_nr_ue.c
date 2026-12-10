@@ -896,6 +896,9 @@ static int get_max_pdcch_symb(const NR_UE_PDCCH_CONFIG *phy_pdcch_config)
   return max_pdcch_symb;
 }
 
+__thread int g_pdcch_defer_ue_idx = -1;
+__thread bool g_pdcch_deferred_ok = false;
+
 void pdcch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data, int pscch_processing)
 {
   NR_UE_PDCCH_CONFIG *phy_pdcch_config = &phy_data->phy_pdcch_config;
@@ -906,7 +909,23 @@ void pdcch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
   /* process PDCCH */
   LOG_D(PHY, " ------ --> %s ChannelComp/LLR Frame.slot %d.%d ------  \n", pscch_processing ? "PSCCH" : "PDCCH", proc->frame_rx % 1024, proc->nr_slot_rx);
   start_meas_nr_ue_phy(ue, DLSCH_RX_PDCCH_STATS);
+  extern __thread int g_pdcch_defer_ue_idx;
+  extern __thread bool g_pdcch_deferred_ok;
+  extern bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
   extern bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
+  if (!pscch_processing && g_pdcch_defer_ue_idx >= 0) {
+    if (nr_ue_pdcch_gpu_submit_async(g_pdcch_defer_ue_idx, ue, proc, phy_data)) {
+      g_pdcch_deferred_ok = true;
+      stop_meas_nr_ue_phy(ue, DLSCH_RX_PDCCH_STATS);
+      TracyCZoneEnd(ctx);
+      return;
+    }
+    if (phy_pdcch_config->nb_search_space == 0) {
+      stop_meas_nr_ue_phy(ue, DLSCH_RX_PDCCH_STATS);
+      TracyCZoneEnd(ctx);
+      return;
+    }
+  }
   if (nr_ue_pdcch_procedures_gpu(ue, proc, phy_data)) {
     stop_meas_nr_ue_phy(ue, DLSCH_RX_PDCCH_STATS);
     TracyCZoneEnd(ctx);

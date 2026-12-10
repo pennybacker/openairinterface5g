@@ -18,14 +18,39 @@
 
 namespace {
 
+#define POLAR_CLIENT_MAX_LOCAL_UES 32
+
 struct PolarDaemonClient {
   pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
   bool initialized = false;
   int shm_fd = -1;
   PolarShmRegion *shm_region = nullptr;
   int shm_slot = -1;
+  int ue_shm_slots[POLAR_CLIENT_MAX_LOCAL_UES];
+  uint32_t ue_wait_seq[POLAR_CLIENT_MAX_LOCAL_UES];
   int8_t param_lut[65][17];
 };
+
+static int claim_polar_shm_slot(PolarShmRegion *reg)
+{
+  for (uint32_t i = 0; i < POLAR_SHM_MAX_UES; ++i) {
+    uint32_t cur = __atomic_load_n(&reg->slots[i].state, __ATOMIC_ACQUIRE);
+    if (cur != POLAR_SLOT_FREE) {
+      pid_t old_pid = (pid_t)reg->slots[i].pid;
+      if (old_pid > 0 && kill(old_pid, 0) != 0 && errno == ESRCH) {
+        __atomic_compare_exchange_n(&reg->slots[i].state, &cur, POLAR_SLOT_FREE,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+      }
+    }
+    uint32_t expected = POLAR_SLOT_FREE;
+    if (__atomic_compare_exchange_n(&reg->slots[i].state, &expected, POLAR_SLOT_IDLE,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      reg->slots[i].pid = (uint32_t)getpid();
+      return (int)i;
+    }
+  }
+  return -1;
+}
 
 static PolarDaemonClient g_state;
 
@@ -97,6 +122,8 @@ int32_t polar_cuda_init_impl(void)
     return -1;
   }
   memset(g_state.param_lut, -1, sizeof(g_state.param_lut));
+  for (int i = 0; i < POLAR_CLIENT_MAX_LOCAL_UES; ++i) g_state.ue_shm_slots[i] = -1;
+  g_state.ue_shm_slots[0] = g_state.shm_slot;
   g_state.initialized = true;
   pthread_mutex_unlock(&g_state.lock);
   return 0;
@@ -110,11 +137,15 @@ int32_t polar_cuda_shutdown_impl(void)
     return 0;
   }
   if (g_state.shm_region) {
-    if (g_state.shm_slot >= 0) {
-      g_state.shm_region->slots[g_state.shm_slot].pid = 0;
-      __atomic_store_n(&g_state.shm_region->slots[g_state.shm_slot].state, POLAR_SLOT_FREE, __ATOMIC_RELEASE);
-      g_state.shm_slot = -1;
+    for (int i = 0; i < POLAR_CLIENT_MAX_LOCAL_UES; ++i) {
+      int s = g_state.ue_shm_slots[i];
+      if (s >= 0) {
+        g_state.shm_region->slots[s].pid = 0;
+        __atomic_store_n(&g_state.shm_region->slots[s].state, POLAR_SLOT_FREE, __ATOMIC_RELEASE);
+        g_state.ue_shm_slots[i] = -1;
+      }
     }
+    g_state.shm_slot = -1;
     munmap(g_state.shm_region, sizeof(PolarShmRegion));
     g_state.shm_region = nullptr;
   }
@@ -262,6 +293,55 @@ int32_t polar_cuda_decode_pdcch_fused_impl(void)
     seq = __atomic_load_n(&slot->done_futex, __ATOMIC_ACQUIRE);
   }
   __atomic_store_n(&slot->state, POLAR_SLOT_IDLE, __ATOMIC_RELEASE);
+  return 0;
+}
+
+polar_fused_pdcch_req_t *polar_cuda_get_fused_buffer_for_ue_impl(int ue_idx)
+{
+  if (!g_state.initialized || ue_idx < 0 || ue_idx >= POLAR_CLIENT_MAX_LOCAL_UES) return nullptr;
+  int s = g_state.ue_shm_slots[ue_idx];
+  if (s < 0) {
+    s = claim_polar_shm_slot(g_state.shm_region);
+    if (s < 0) return nullptr;
+    g_state.ue_shm_slots[ue_idx] = s;
+  }
+  return &g_state.shm_region->slots[s].fused;
+}
+
+int32_t polar_cuda_submit_pdcch_fused_async_impl(int ue_idx)
+{
+  if (!g_state.initialized || ue_idx < 0 || ue_idx >= POLAR_CLIENT_MAX_LOCAL_UES) return -1;
+  int s = g_state.ue_shm_slots[ue_idx];
+  if (s < 0) return -1;
+  PolarShmUeSlot *slot = &g_state.shm_region->slots[s];
+  g_state.ue_wait_seq[ue_idx] = __atomic_load_n(&slot->done_futex, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&slot->state, POLAR_SLOT_SUBMITTED_FUSED, __ATOMIC_SEQ_CST);
+  return 0;
+}
+
+int32_t polar_cuda_kick_and_wait_pdcch_group_impl(const int *ue_idxs, int count)
+{
+  if (!g_state.initialized || count <= 0) return 0;
+  PolarShmRegion *reg = g_state.shm_region;
+  if (__atomic_load_n(&reg->daemon_sleeping, __ATOMIC_SEQ_CST) != 0U) {
+    __atomic_fetch_add(&reg->doorbell, 1U, __ATOMIC_ACQ_REL);
+    polar_futex_wake_one(&reg->doorbell);
+  }
+  // Wait for all submitted UEs (usually all finish in the same GPU mega-batch -> 1 futex wait total!)
+  for (int i = count - 1; i >= 0; --i) {
+    int u = ue_idxs[i];
+    if (u < 0 || u >= POLAR_CLIENT_MAX_LOCAL_UES) continue;
+    int s = g_state.ue_shm_slots[u];
+    if (s < 0) continue;
+    PolarShmUeSlot *slot = &reg->slots[s];
+    uint32_t seq = g_state.ue_wait_seq[u];
+    while (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != POLAR_SLOT_DONE) {
+      if (__atomic_load_n(&reg->running, __ATOMIC_ACQUIRE) == 0U) return -1;
+      polar_futex_wait(&slot->done_futex, seq, 5000000L);
+      seq = __atomic_load_n(&slot->done_futex, __ATOMIC_ACQUIRE);
+    }
+    __atomic_store_n(&slot->state, POLAR_SLOT_IDLE, __ATOMIC_RELEASE);
+  }
   return 0;
 }
 

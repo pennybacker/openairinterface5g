@@ -784,11 +784,34 @@ void nr_pdcch_dci_indication(const UE_nr_rxtx_proc_t *proc,
   
 }
 
-bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data)
+#define PDCCH_ASYNC_MAX_UES 32
+
+typedef struct {
+  fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15;
+  int ss_idx;
+  int m;
+  int j;
+  int k;
+  int cce;
+  int L;
+  int dci_length;
+} pdcch_async_meta_t;
+
+typedef struct {
+  polar_fused_pdcch_req_t *req;
+  int num_batch;
+  pdcch_async_meta_t meta[POLAR_GPU_MAX_CANDIDATES];
+} pdcch_async_ctx_t;
+
+static __thread pdcch_async_ctx_t g_pdcch_async[PDCCH_ASYNC_MAX_UES];
+
+bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data)
 {
+  if (ue_idx < 0 || ue_idx >= PDCCH_ASYNC_MAX_UES)
+    return false;
   pthread_once(&g_polar_gpu_once, init_polar_gpu_once);
-  if (!g_polar_gpu_loaded || !g_polar_gpu_itf.nrPolar_coding_decode_pdcch_fused ||
-      !g_polar_gpu_itf.nrPolar_coding_get_fused_buffer || !g_polar_gpu_itf.nrPolar_coding_register_fep) {
+  if (!g_polar_gpu_loaded || !g_polar_gpu_itf.nrPolar_coding_submit_pdcch_fused_async ||
+      !g_polar_gpu_itf.nrPolar_coding_get_fused_buffer_for_ue || !g_polar_gpu_itf.nrPolar_coding_register_fep) {
     return false;
   }
 
@@ -823,22 +846,14 @@ bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *pro
     return false;
   }
 
-  polar_fused_pdcch_req_t *req = g_polar_gpu_itf.nrPolar_coding_get_fused_buffer();
+  polar_fused_pdcch_req_t *req = g_polar_gpu_itf.nrPolar_coding_get_fused_buffer_for_ue(ue_idx);
   if (!req) {
     return false;
   }
 
-  // Fill search-space descriptors and candidate REG mappings first; bail cleanly on any unsupported case
-  struct {
-    fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15;
-    int ss_idx;
-    int m;
-    int j;
-    int k;
-    int cce;
-    int L;
-    int dci_length;
-  } meta[POLAR_GPU_MAX_CANDIDATES];
+  pdcch_async_ctx_t *ctx = &g_pdcch_async[ue_idx];
+  ctx->req = req;
+  pdcch_async_meta_t *meta = ctx->meta;
   int num_batch = 0;
 
   req->slot_rx = (uint16_t)proc->nr_slot_rx;
@@ -994,9 +1009,10 @@ bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *pro
   }
 
   req->num_candidates = (uint16_t)num_batch;
+  ctx->num_batch = num_batch;
   if (num_batch == 0) {
     phy_pdcch_config->nb_search_space = 0;
-    return true;
+    return false;
   }
 
   if (ue->fd_ifdevice && ue->fd_ifdevice->get_fd_shm_slot
@@ -1044,21 +1060,32 @@ bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *pro
     }
   }
 
-  if (g_polar_gpu_itf.nrPolar_coding_decode_pdcch_fused() != 0) {
-    return false;
-  }
+  return g_polar_gpu_itf.nrPolar_coding_submit_pdcch_fused_async(ue_idx) == 0;
+}
 
+int nr_ue_pdcch_gpu_kick_and_wait(const int *ue_idxs, int count)
+{
+  if (!g_polar_gpu_loaded || !g_polar_gpu_itf.nrPolar_coding_kick_and_wait_pdcch_group)
+    return -1;
+  return g_polar_gpu_itf.nrPolar_coding_kick_and_wait_pdcch_group(ue_idxs, count);
+}
+
+void nr_ue_pdcch_gpu_complete(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data)
+{
+  pdcch_async_ctx_t *ctx = &g_pdcch_async[ue_idx];
+  const polar_fused_pdcch_req_t *req = ctx->req;
+  const int num_batch = ctx->num_batch;
   fapi_nr_dci_indication_t dci_ind = {.SFN = proc->frame_rx, .slot = proc->nr_slot_rx, .number_of_dcis = 0};
   int last_matched_ss = -1, last_matched_m = -1, last_matched_j = -1;
   for (int b = 0; b < num_batch; b++) {
-    const fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15 = meta[b].rel15;
-    if (meta[b].ss_idx == last_matched_ss && meta[b].m == last_matched_m && meta[b].j == last_matched_j) {
+    const fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15 = ctx->meta[b].rel15;
+    if (ctx->meta[b].ss_idx == last_matched_ss && ctx->meta[b].m == last_matched_m && ctx->meta[b].j == last_matched_j) {
       continue;
     }
     bool is_SI = rel15->rnti == SI_RNTI;
     bool already_found = false;
     for (int ind = 0; ind < dci_ind.number_of_dcis; ind++) {
-      if (!is_SI && rel15->rnti == dci_ind.dci_list[ind].rnti && meta[b].dci_length == dci_ind.dci_list[ind].payloadSize) {
+      if (!is_SI && rel15->rnti == dci_ind.dci_list[ind].rnti && ctx->meta[b].dci_length == dci_ind.dci_list[ind].payloadSize) {
         already_found = true;
         break;
       }
@@ -1066,10 +1093,10 @@ bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *pro
     if (already_found) continue;
 
     if (req->out_crc_xor[b] == rel15->rnti) {
-      record_decoded_dci(rel15, meta[b].cce, meta[b].L, meta[b].k, meta[b].dci_length, req->out_payload[b], &dci_ind);
-      last_matched_ss = meta[b].ss_idx;
-      last_matched_m = meta[b].m;
-      last_matched_j = meta[b].j;
+      record_decoded_dci(rel15, ctx->meta[b].cce, ctx->meta[b].L, ctx->meta[b].k, ctx->meta[b].dci_length, req->out_payload[b], &dci_ind);
+      last_matched_ss = ctx->meta[b].ss_idx;
+      last_matched_m = ctx->meta[b].m;
+      last_matched_j = ctx->meta[b].j;
     }
   }
 
@@ -1082,6 +1109,18 @@ bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *pro
                                                                       .phy_data = phy_data,
                                                                       .dci_ind = &dci_ind};
   ue->if_inst->dl_indication(&dl_indication);
-  phy_pdcch_config->nb_search_space = 0;
+  phy_data->phy_pdcch_config.nb_search_space = 0;
+}
+
+bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data)
+{
+  if (!nr_ue_pdcch_gpu_submit_async(0, ue, proc, phy_data)) {
+    return (phy_data->phy_pdcch_config.nb_search_space == 0);
+  }
+  int u0 = 0;
+  if (nr_ue_pdcch_gpu_kick_and_wait(&u0, 1) != 0) {
+    return false;
+  }
+  nr_ue_pdcch_gpu_complete(0, ue, proc, phy_data);
   return true;
 }

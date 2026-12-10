@@ -71,6 +71,9 @@ typedef int32_t(nrPolar_coding_register_fep_t)(uint16_t ofdm_symbol_size,
                                                const int16_t *timeshift_rotation);
 typedef polar_fused_pdcch_req_t *(nrPolar_coding_get_fused_buffer_t)(void);
 typedef int32_t(nrPolar_coding_decode_pdcch_fused_t)(void);
+typedef polar_fused_pdcch_req_t *(nrPolar_coding_get_fused_buffer_for_ue_t)(int ue_idx);
+typedef int32_t(nrPolar_coding_submit_pdcch_fused_async_t)(int ue_idx);
+typedef int32_t(nrPolar_coding_kick_and_wait_pdcch_group_t)(const int *ue_idxs, int count);
 
 typedef struct {
   nrPolar_coding_init_t *nrPolar_coding_init;
@@ -79,6 +82,9 @@ typedef struct {
   nrPolar_coding_register_fep_t *nrPolar_coding_register_fep;
   nrPolar_coding_get_fused_buffer_t *nrPolar_coding_get_fused_buffer;
   nrPolar_coding_decode_pdcch_fused_t *nrPolar_coding_decode_pdcch_fused;
+  nrPolar_coding_get_fused_buffer_for_ue_t *nrPolar_coding_get_fused_buffer_for_ue;
+  nrPolar_coding_submit_pdcch_fused_async_t *nrPolar_coding_submit_pdcch_fused_async;
+  nrPolar_coding_kick_and_wait_pdcch_group_t *nrPolar_coding_kick_and_wait_pdcch_group;
 } nrPolar_coding_interface_t;
 
 int load_nrPolar_coding_interface(char *version, nrPolar_coding_interface_t *itf);
