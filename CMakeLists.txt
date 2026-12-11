@@ -995,6 +995,7 @@ set(PHY_SRC_UE
   ${OPENAIR1_DIR}/PHY/NR_UE_TRANSPORT/nr_slsch_ue.c
   ${OPENAIR1_DIR}/PHY/NR_UE_TRANSPORT/nr_prach.c
   ${OPENAIR1_DIR}/PHY/NR_UE_TRANSPORT/dci_nr.c
+  ${OPENAIR1_DIR}/PHY/NR_UE_TRANSPORT/dci_nr_gpu.c
   ${OPENAIR1_DIR}/PHY/NR_UE_TRANSPORT/nr_sci.c
   ${OPENAIR1_DIR}/PHY/NR_UE_TRANSPORT/pucch_nr.c
   ${OPENAIR1_DIR}/PHY/NR_UE_TRANSPORT/csi_rx.c
@@ -1809,6 +1810,7 @@ if (OAI_RU_FRONTHAUL)
     ${OPENAIR_DIR}/openair1/SCHED/phy_procedures_lte_common.c
     ${OPENAIR_DIR}/executables/main_nr_ru.c
     ${OPENAIR_DIR}/executables/nr-oru.c
+    ${OPENAIR_DIR}/executables/oru_fd_shm_server.c
   )
   target_link_libraries(nr-oru PRIVATE
     UTIL NR_PHY_RU PHY_NR shlib_loader dl oru_fh oru_beamforming MAC_NR_COMMON PHY_NR_COMMON
@@ -1902,6 +1904,7 @@ add_executable(nr-uesoftmodem
   ${OPENAIR_DIR}/executables/nr-ue.c
   ${OPENAIR_DIR}/executables/nr-ue-ru.c
   ${OPENAIR_DIR}/executables/nr-ue-fd.c
+  ${OPENAIR_DIR}/executables/nr_ue_fd_shm.c
   ${OPENAIR1_DIR}/PHY/TOOLS/phy_scope_interface.c
   ${NFAPI_USER_DIR}/nfapi.c
   )
@@ -1974,6 +1977,7 @@ target_link_libraries(ldpctest PRIVATE
   -Wl,--whole-archive crc_byte -Wl,--no-whole-archive
 )
 if (ENABLE_LDPC_CUDA)
+  add_subdirectory(${OPENAIR1_DIR}/PHY/GPU_DAEMON)
   # ldpctest.c uses gpuHostAlloc(), so include dir/link libr to make available
   # TODO don't write it directly into ldpctest, but separate compilation unit?
   if (LDPC_GPU_BACKEND STREQUAL "HIP")

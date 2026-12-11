@@ -548,6 +548,9 @@ typedef struct UE_nr_rxtx_proc_s {
   int hfn_tx;
   /// hyper frame number to act upon for reception
   int hfn_rx;
+  /// Optional 2-phase multi-UE GPU PDCCH batching (0 = immediate, 1 = defer to group kick)
+  uint8_t pdcch_defer_active;
+  uint8_t pdcch_defer_ue_idx;
 } UE_nr_rxtx_proc_t;
 
 typedef struct {
