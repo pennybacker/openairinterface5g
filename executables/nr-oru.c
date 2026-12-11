@@ -16,6 +16,7 @@
 #include "openair1/PHY/MODULATION/nr_modulation.h"
 #include "openair1/SCHED_NR/sched_nr.h"
 #include "openair1/PHY/MODULATION/phy_ofdm_mod.h"
+#include "executables/oru_fd_shm_server.h"
 #include "openair2/LAYER2/NR_MAC_COMMON/nr_mac_common.h"
 
 #define CONFIG_SECTION_ORU "ORUs.[0]"
@@ -798,7 +799,9 @@ static void assemble_dl_symbol(ORU_t *oru,
   RU_t *ru = (RU_t *)oru->ru;
   NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
   const int n_sc = n_rb_dl * NR_NB_SC_PER_RB;
-  c16_t rotation = *(fp->symbol_rotation[0] + (slot % fp->slots_per_subframe) * fp->symbols_per_slot + symbol);
+  c16_t rotation = oru_fd_shm_enabled()
+                       ? (c16_t){.r = 32767, .i = 0}
+                       : *(fp->symbol_rotation[0] + (slot % fp->slots_per_subframe) * fp->symbols_per_slot + symbol);
 
   combine_dl_streams(txDataF, ru->nb_tx, n_sc, streams, num_streams, &oru->codebook, rotation);
 }
@@ -864,7 +867,7 @@ void *oru_north_read_worker(void *arg)
 
   pthread_mutex_lock(&oru->tx_write.mutex);
   if (!oru->tx_write.initialized) {
-    if (ru->rfdevice.get_timestamp) {
+    if (!oru_fd_shm_enabled() && ru->rfdevice.get_timestamp) {
       struct timespec utc_anchor_point;
       oru_fh_get_utc_anchor_point(oru->fronthaul, &start_hyper_frame, &start_frame, &start_slot, &utc_anchor_point);
       start_timestamp = ru->rfdevice.get_timestamp(&ru->rfdevice, &utc_anchor_point);
@@ -923,12 +926,17 @@ anchor_ready:
     uint64_t num_frames = (hyper_frame - start_hyper_frame) * 1024 + frame;
     int64_t timestamp = start_timestamp + num_frames * fp->samples_per_frame + get_samples_slot_timestamp(fp, slot)
                         + get_samples_symbol_timestamp(fp, slot, symbol);
-    if (timestamp < 0) {
+    if (!oru_fd_shm_enabled() && timestamp < 0) {
       continue;
     }
     assemble_dl_symbol(oru, slot, symbol, txDataF_ptr, fp->N_RB_DL, dl_streams, num_streams);
-    uint64_t abs_symbol = num_frames * (fp->slots_per_frame * fp->symbols_per_slot) + slot * fp->symbols_per_slot + symbol;
-    dl_symbol_process(oru, frame, slot, symbol, txDataF_ptr, timestamp, abs_symbol);
+    if (oru_fd_shm_enabled()) {
+      const uint64_t abs_slot = num_frames * (uint64_t)fp->slots_per_frame + (uint64_t)slot;
+      oru_fd_shm_write_dl_symbol(abs_slot, symbol, txDataF_ptr[0]);
+    } else {
+      uint64_t abs_symbol = num_frames * (fp->slots_per_frame * fp->symbols_per_slot) + slot * fp->symbols_per_slot + symbol;
+      dl_symbol_process(oru, frame, slot, symbol, txDataF_ptr, timestamp, abs_symbol);
+    }
     if (frame % 256 == 0 && slot == 0 && symbol == 0) {
       LOG_I(PHY, "[RU_thread] read data: frame %d, slot %d, symbol %d\n", frame, slot, symbol);
     }
@@ -966,13 +974,18 @@ void receive_prach(ORU_t *oru, int frame, int slot, int symbol, int prach_symbol
   c16_t rxdataF[ru->nb_rx][NR_PRACH_SEQ_LEN_L];
   memset(rxdataF, 0, sizeof(rxdataF));
 
-  rx_nr_prach_ru_rep(&oru->prach_item,
-                     ru->common.rxdata,
-                     fp,
-                     ru->N_TA_offset,
-                     prach_symbol,
-                     0, // prachOccasion
-                     rxdataF);
+  if (oru_fd_shm_enabled()) {
+    const uint64_t fs_key = (uint64_t)frame * (uint64_t)fp->slots_per_frame + (uint64_t)slot;
+    oru_fd_shm_read_prach(fs_key, ru->nb_rx, NR_PRACH_SEQ_LEN_L, rxdataF);
+  } else {
+    rx_nr_prach_ru_rep(&oru->prach_item,
+                       ru->common.rxdata,
+                       fp,
+                       ru->N_TA_offset,
+                       prach_symbol,
+                       0, // prachOccasion
+                       rxdataF);
+  }
 
   c16_t *rxdataF_ptr[ru->nb_rx];
   for (int aarx = 0; aarx < ru->nb_rx; aarx++) {
@@ -1041,8 +1054,8 @@ static void receive_pusch(ORU_t *oru, int frame, int slot, int symbol, ul_job_t 
     memcpy(&rxdataF[re0], &ant_fft[aarx][re0], (re1 - re0) * sizeof(c16_t));
   }
 
-  // Phase decompensation (conjugate rotation for UL); PRB offsets keep the 16-byte alignment it needs
-  if (re1 > re0) {
+  // Phase decompensation (conjugate rotation for UL); skipped in FD-SHM mode (no UL IFFT/rotation)
+  if (re1 > re0 && !oru_fd_shm_enabled()) {
     apply_nr_rotation_symbol_fftshifted_RX(fp->symbols_per_slot,
                                            fp->slots_per_subframe,
                                            fp->timeshift_symbol_rotation + re0,
@@ -1151,10 +1164,15 @@ static void ul_fft_pool_task(void *args)
   }
   // Window offset, N_TA and frame-boundary wrap all inside nr_symbol_fep_ul_shifted(); its output is the band in
   // PRB order at [0, N_RB_UL * 12) of each window.
-  for (int a = 0; a < nb_rx; a++) {
-    if (!used[a])
-      continue;
-    nr_symbol_fep_ul_shifted(fp, (c16_t *)ru->common.rxdata[a], &item->ant_fft[a * n], item->symbol, item->slot, ru->N_TA_offset);
+  if (oru_fd_shm_enabled()) {
+    const uint64_t fs_key = (uint64_t)item->frame * (uint64_t)fp->slots_per_frame + (uint64_t)item->slot;
+    oru_fd_shm_read_ul_symbol(fs_key, item->symbol, nb_rx, n, used, item->ant_fft);
+  } else {
+    for (int a = 0; a < nb_rx; a++) {
+      if (!used[a])
+        continue;
+      nr_symbol_fep_ul_shifted(fp, (c16_t *)ru->common.rxdata[a], &item->ant_fft[a * n], item->symbol, item->slot, ru->N_TA_offset);
+    }
   }
 
   item->refs = item->nb_jobs; // plain store: readers only exist after the pushes below
@@ -1330,7 +1348,11 @@ void *oru_south_read_thread(void *arg)
   // Absolute symbol of the next south-side symbol, counted from the anchor point (keeps the hyperframe)
   uint64_t south_abs = 0;
   struct timespec utc_anchor_point;
-  if (ru->rfdevice.get_timestamp) {
+  if (oru_fd_shm_enabled()) {
+    oru_fh_get_utc_anchor_point(oru->fronthaul, &hyper_frame, &start_frame, &start_slot, &utc_anchor_point);
+    south_abs = oru_fh_absolute_symbol(oru->fronthaul, hyper_frame, start_frame, start_slot, 0);
+    notify_north_read(hyper_frame, start_frame, start_slot, 0);
+  } else if (ru->rfdevice.get_timestamp) {
     AssertFatal(ru->rfdevice.get_timestamp != NULL, "rfdevice has no capability to translate UTC timestamp to sample index\n");
     oru_fh_get_utc_anchor_point(oru->fronthaul, &hyper_frame, &start_frame, &start_slot, &utc_anchor_point);
     south_abs = oru_fh_absolute_symbol(oru->fronthaul, hyper_frame, start_frame, start_slot, 0);
@@ -1401,27 +1423,36 @@ void *oru_south_read_thread(void *arg)
 
   ul_calendar_t *ul_cal = calloc_or_fail(1, sizeof(*ul_cal)); // about 1.4 MB: too big for the thread stack
 
+  uint64_t south_frame_count = start_frame;
+
   while (!oai_exit) {
     int rx_slot_type = nr_slot_select(&ru->config, frame, slot);
+    const uint64_t cur_abs_slot = south_frame_count * (uint64_t)fp->slots_per_frame + (uint64_t)slot;
     for (int symbol = 0; symbol < 14; symbol++) {
-      int samples_to_read = get_samples_symbol_duration(fp, slot, symbol, 1);
-      size_t offset = get_samples_slot_timestamp(fp, slot) + get_samples_symbol_timestamp(fp, slot, symbol);
-      c16_t *rxp[fp->nb_antennas_rx];
-      for (int aarx = 0; aarx < fp->nb_antennas_rx; aarx++) {
-        rxp[aarx] = (c16_t *)&ru->common.rxdata[aarx][offset];
-      }
+      if (oru_fd_shm_enabled()) {
+        oru_fh_wait_symbol_end(oru->fronthaul, south_abs);
+        if (symbol == 13)
+          oru_fd_shm_publish_dl_slot(cur_abs_slot);
+      } else {
+        int samples_to_read = get_samples_symbol_duration(fp, slot, symbol, 1);
+        size_t offset = get_samples_slot_timestamp(fp, slot) + get_samples_symbol_timestamp(fp, slot, symbol);
+        c16_t *rxp[fp->nb_antennas_rx];
+        for (int aarx = 0; aarx < fp->nb_antennas_rx; aarx++) {
+          rxp[aarx] = (c16_t *)&ru->common.rxdata[aarx][offset];
+        }
 
-      openair0_timestamp_t timestamp;
-      int num_samples_read = ru->rfdevice.trx_read_func(&ru->rfdevice, &timestamp, (void **)rxp, samples_to_read, ru->nb_rx);
-      AssertFatal(num_samples_read == samples_to_read, "Unexpected number of samples received\n");
-      LOG_D(PHY,
-            "[ORU south] read data: frame %d, slot %d, symbol %d, timestamp %ld num_symbols %d, samples %d\n",
-            frame,
-            slot,
-            symbol,
-            timestamp,
-            1,
-            num_samples_read);
+        openair0_timestamp_t timestamp;
+        int num_samples_read = ru->rfdevice.trx_read_func(&ru->rfdevice, &timestamp, (void **)rxp, samples_to_read, ru->nb_rx);
+        AssertFatal(num_samples_read == samples_to_read, "Unexpected number of samples received\n");
+        LOG_D(PHY,
+              "[ORU south] read data: frame %d, slot %d, symbol %d, timestamp %ld num_symbols %d, samples %d\n",
+              frame,
+              slot,
+              symbol,
+              timestamp,
+              1,
+              num_samples_read);
+      }
 
       // Drain the UL job ring into the calendar (jobs already due dispatch immediately)
       const uint64_t reader_abs = ((uint64_t)frame * fp->slots_per_frame + slot) * NR_SYMBOLS_PER_SLOT + symbol;
@@ -1432,7 +1463,7 @@ void *oru_south_read_thread(void *arg)
 
       const bool ul_symbol = rx_slot_type == NR_UPLINK_SLOT || rx_slot_type == NR_MIXED_SLOT;
       const int prach_symbol = get_prach_symbol(oru, frame, slot, symbol, ru->numerology);
-      if (ul_symbol || prach_symbol != -1) {
+      if (!oru_fd_shm_enabled() && (ul_symbol || prach_symbol != -1)) {
         // rfsimulator delivers UE samples up to a few slots before their air time. Hold the symbol until a
         // real O-RU would have received it; with an RF device or vrtsim this returns at once.
         oru_fh_wait_symbol_end(oru->fronthaul, south_abs);
@@ -1449,6 +1480,7 @@ void *oru_south_read_thread(void *arg)
     if (slot == fp->slots_per_frame) {
       slot = 0;
       frame++;
+      south_frame_count++;
       if (frame == 1024) {
         frame = 0;
       }

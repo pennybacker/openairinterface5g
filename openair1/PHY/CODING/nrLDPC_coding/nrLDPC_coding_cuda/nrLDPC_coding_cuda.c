@@ -13,9 +13,13 @@
 #include "common/utils/threadPool/task_ans.h"
 
 /* segment interface */
+extern int nrLDPC_cuda_using_daemon(void);
+extern int nrLDPC_daemon_try_attach(void);
 extern int32_t LDPCinit_cuda();
 int32_t LDPCinit()
 {
+  if (nrLDPC_daemon_try_attach())
+    return 0;
   return LDPCinit_cuda();
 }
 
@@ -23,6 +27,8 @@ int32_t LDPCinit()
 extern int32_t LDPCshutdown_cuda();
 int32_t LDPCshutdown()
 {
+  if (nrLDPC_cuda_using_daemon())
+    return 0;
   return LDPCshutdown_cuda();
 }
 
@@ -81,6 +87,8 @@ static bool cuda_encoder_supports(const nrLDPC_TB_encoding_parameters_t *tbp)
   }
 }
 
+extern int nrLDPC_daemon_can_decode(const nrLDPC_TB_decoding_parameters_t *tbp);
+
 int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *slot_params)
 {
   // this should be the same as previous nrLDPC_coding_encoder() in nrLDPC_coding_segment_encoder.c
@@ -95,7 +103,7 @@ int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *slot_params)
   int offset[32];
   for (int dlsch_id = 0; dlsch_id < slot_params->nb_TBs; dlsch_id++) {
     nrLDPC_TB_encoding_parameters_t *tbp = &slot_params->TBs[dlsch_id];
-    if (cuda_encoder_supports(tbp) && tbp->C > 8) {
+    if (!nrLDPC_cuda_using_daemon() && cuda_encoder_supports(tbp) && tbp->C > 8) {
       nrLDPC_coding_encoder32(slot_params, tbp);
     } else {
       // this is not handled by CUDA, handle with CPU
@@ -140,7 +148,7 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot_params)
   int nb_gpu = 0;
   for (int pusch_id = 0; pusch_id < slot_params->nb_TBs; pusch_id++) {
     nrLDPC_TB_decoding_parameters_t *tbp = &slot_params->TBs[pusch_id];
-    if (tbp->Z >= 128 && tbp->BG == 1) {
+    if (nrLDPC_cuda_using_daemon() ? nrLDPC_daemon_can_decode(tbp) : (tbp->Z >= 128 && tbp->BG == 1)) {
       tbGPU[nb_gpu++] = tbp;
     } else {
       // this is not handled by CUDA, handle with CPU

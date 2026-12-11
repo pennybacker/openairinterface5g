@@ -896,6 +896,8 @@ static int get_max_pdcch_symb(const NR_UE_PDCCH_CONFIG *phy_pdcch_config)
   return max_pdcch_symb;
 }
 
+__thread bool g_pdcch_deferred_ok = false;
+
 void pdcch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data, int pscch_processing)
 {
   NR_UE_PDCCH_CONFIG *phy_pdcch_config = &phy_data->phy_pdcch_config;
@@ -906,6 +908,26 @@ void pdcch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
   /* process PDCCH */
   LOG_D(PHY, " ------ --> %s ChannelComp/LLR Frame.slot %d.%d ------  \n", pscch_processing ? "PSCCH" : "PDCCH", proc->frame_rx % 1024, proc->nr_slot_rx);
   start_meas_nr_ue_phy(ue, DLSCH_RX_PDCCH_STATS);
+  extern bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
+  extern bool nr_ue_pdcch_procedures_gpu(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data);
+  if (!pscch_processing && proc->pdcch_defer_active) {
+    if (nr_ue_pdcch_gpu_submit_async((int)proc->pdcch_defer_ue_idx, ue, proc, phy_data)) {
+      g_pdcch_deferred_ok = true;
+      stop_meas_nr_ue_phy(ue, DLSCH_RX_PDCCH_STATS);
+      TracyCZoneEnd(ctx);
+      return;
+    }
+    if (phy_pdcch_config->nb_search_space == 0) {
+      stop_meas_nr_ue_phy(ue, DLSCH_RX_PDCCH_STATS);
+      TracyCZoneEnd(ctx);
+      return;
+    }
+  }
+  if (nr_ue_pdcch_procedures_gpu(ue, proc, phy_data)) {
+    stop_meas_nr_ue_phy(ue, DLSCH_RX_PDCCH_STATS);
+    TracyCZoneEnd(ctx);
+    return;
+  }
   NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
   NR_DL_FRAME_PARMS *fep_fp = pscch_processing ? &ue->SL_UE_PHY_PARAMS.sl_frame_params : fp;
   const int num_monitoring_occ = get_max_pdcch_monOcc(phy_pdcch_config, fep_fp->symbols_per_slot);
@@ -1270,6 +1292,9 @@ int pbch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_da
 
 void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data)
 {
+  if (!phy_data->csiim_vars.active && phy_data->num_csirs == 0 && phy_data->n_dlsch_codewords == 0)
+    return;
+
   int frame_rx = proc->frame_rx;
   int nr_slot_rx = proc->nr_slot_rx;
   int gNB_id = proc->gNB_id;

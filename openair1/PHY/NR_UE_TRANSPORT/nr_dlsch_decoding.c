@@ -76,7 +76,7 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
     nb_re_dmrs = 4 * dlsch_config->n_dmrs_cdm_groups;
   uint16_t dmrs_length = get_num_dmrs(dlsch_config->dlDmrsSymbPos);
 
-  TB_parameters.harq_unique_pid = 2 * harq_pid + cw_info->tb_idx;
+  TB_parameters.harq_unique_pid = (uint32_t)phy_vars_ue->Mod_id * 32U + 2U * harq_pid + cw_info->tb_idx;
   TB_parameters.G = G;
   TB_parameters.nb_rb = number_rbs;
   TB_parameters.Qm = cw_info->qamModOrder;

@@ -548,6 +548,9 @@ typedef struct UE_nr_rxtx_proc_s {
   int hfn_tx;
   /// hyper frame number to act upon for reception
   int hfn_rx;
+  /// Optional 2-phase multi-UE GPU PDCCH batching (0 = immediate, 1 = defer to group kick)
+  uint8_t pdcch_defer_active;
+  uint8_t pdcch_defer_ue_idx;
 } UE_nr_rxtx_proc_t;
 
 typedef struct {
@@ -661,14 +664,23 @@ enum stream_status_e { STREAM_STATUS_UNSYNC, STREAM_STATUS_SYNCING, STREAM_STATU
 /* this structure is used to pass both UE phy vars and
  * proc to the function UE_thread_rxn_txnp4
  */
+typedef struct {
+  UE_nr_rxtx_proc_t proc;
+  PHY_VARS_NR_UE *UE;
+  int writeBlockSize;
+  dynamic_barrier_t *next_barrier;
+  uint64_t absolute_deadline_us;
+  Actor_t *ul_actors;
+} nr_tx_thread_data_t;
+
 typedef struct nr_rxtx_thread_data_s {
   UE_nr_rxtx_proc_t proc;
   PHY_VARS_NR_UE *UE;
   int writeBlockSize;
-  nr_phy_data_t phy_data;
   dynamic_barrier_t* next_barrier;
   uint64_t absolute_deadline_us;
   Actor_t *ul_actors;
+  nr_phy_data_t phy_data; // kept last so TX-only allocations can omit it via offsetof
 } nr_rxtx_thread_data_t;
 
 typedef struct LDPCDecode_ue_s {

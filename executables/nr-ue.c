@@ -88,7 +88,7 @@
 
 void start_process_slot_tx(void* arg) {
   notifiedFIFO_elt_t *newTx = arg;
-  nr_rxtx_thread_data_t *curMsgTx = NotifiedFifoData(newTx);
+  nr_tx_thread_data_t *curMsgTx = NotifiedFifoData(newTx);
   int num_ul_actors = get_nrUE_params()->num_ul_actors;
   if (num_ul_actors > 0) {
     pushNotifiedFIFO(&curMsgTx->ul_actors[curMsgTx->proc.nr_slot_tx % num_ul_actors].fifo, newTx);
@@ -295,7 +295,7 @@ int nr_ue_slot_select(const fapi_nr_config_request_t *cfg, int nr_slot)
 }
 
 /* txp NULL: nothing is transmitted in the slot, the reorder ring counts the write without adding samples */
-static void RU_write(nr_rxtx_thread_data_t *rxtxD, bool sl_tx_action, c16_t **txp)
+static void RU_write(nr_tx_thread_data_t *rxtxD, bool sl_tx_action, c16_t **txp)
 {
   int writeBlockSize = rxtxD->writeBlockSize;
   if (writeBlockSize == 0)
@@ -407,10 +407,9 @@ static void RU_write(nr_rxtx_thread_data_t *rxtxD, bool sl_tx_action, c16_t **tx
 void processSlotTX(void *arg)
 {
   TracyCZone(ctx, true);
-  nr_rxtx_thread_data_t *rxtxD = arg;
+  nr_tx_thread_data_t *rxtxD = arg;
   const UE_nr_rxtx_proc_t *proc = &rxtxD->proc;
   PHY_VARS_NR_UE *UE = rxtxD->UE;
-  nr_phy_data_tx_t phy_data = {0};
   bool sl_tx_action = false;
   bool transmit = true; // false: no signal in this slot
 
@@ -426,6 +425,7 @@ void processSlotTX(void *arg)
   }
 
   if (proc->tx_slot_type == NR_UPLINK_SLOT || proc->tx_slot_type == NR_MIXED_SLOT) {
+    nr_phy_data_tx_t phy_data = {0};
     if (UE->sl_mode == SL_MODE2_SUPPORTED && proc->tx_slot_type == NR_SIDELINK_SLOT) {
       // trigger L2 to run ue_sidelink_scheduler thru IF module
       if (UE->if_inst != NULL && UE->if_inst->sl_indication != NULL) {
@@ -467,12 +467,14 @@ void processSlotTX(void *arg)
         UE->if_inst->ul_indication(&ul_indication);
         stop_meas(&UE->ue_ul_indication_stats);
       }
-      dynamic_barrier_join(rxtxD->next_barrier);
+      if (rxtxD->next_barrier)
+        dynamic_barrier_join(rxtxD->next_barrier);
 
       transmit = phy_procedures_nrUE_TX(UE, proc, &phy_data, txp);
     }
   } else {
-    dynamic_barrier_join(rxtxD->next_barrier);
+    if (rxtxD->next_barrier)
+      dynamic_barrier_join(rxtxD->next_barrier);
     transmit = UE->sl_mode == SL_MODE2_SUPPORTED; // DL slot
   }
   // Note: SL non-transmit slots used to leave a stale waveform in txData here (a
@@ -481,7 +483,7 @@ void processSlotTX(void *arg)
   // calling phy_procedures_nrUE_SL_TX() above, whose OFDM modulator zeros this
   // slot's txData when no channel is scheduled.
   RU_write(rxtxD, sl_tx_action, transmit ? txp : NULL);
-  if (UE->sl_mode == SL_MODE2_SUPPORTED && proc->tx_slot_type == NR_SIDELINK_SLOT)
+  if (UE->sl_mode == SL_MODE2_SUPPORTED && proc->tx_slot_type == NR_SIDELINK_SLOT && rxtxD->next_barrier)
     dynamic_barrier_join(rxtxD->next_barrier);
   TracyCZoneEnd(ctx);
 }
@@ -988,6 +990,8 @@ void *UE_thread(void *arg)
 
   c16_t *sync_buf[fp->nb_antennas_rx];
   memset(sync_buf, 0, sizeof(sync_buf)); // mandatory for CI compile options
+  // Persistent RX message reused across slots when num_dl_actors == 0 (avoids 40 KB memset per slot)
+  nr_rxtx_thread_data_t inline_rxMsg = {0};
 
   while (!oai_exit) {
     if (syncRunning) {
@@ -1181,34 +1185,31 @@ void *UE_thread(void *arg)
     TracyCFrameMark;
 
     int slot_nr = absolute_slot % nb_slot_frame;
-    nr_rxtx_thread_data_t curMsg = {0};
-    curMsg.UE=UE;
+    UE_nr_rxtx_proc_t cur_proc = {0};
     // update thread index for received subframe
-    curMsg.proc.nr_slot_rx  = slot_nr;
-    curMsg.proc.nr_slot_tx  = (absolute_slot + duration_rx_to_tx) % nb_slot_frame;
-    curMsg.proc.frame_rx    = (absolute_slot / nb_slot_frame) % MAX_FRAME_NUMBER;
-    curMsg.proc.frame_tx    = ((absolute_slot + duration_rx_to_tx) / nb_slot_frame) % MAX_FRAME_NUMBER;
-    curMsg.proc.hfn_rx      = (absolute_slot / nb_slot_frame) / MAX_FRAME_NUMBER;
-    curMsg.proc.hfn_tx      = ((absolute_slot + duration_rx_to_tx) / nb_slot_frame) / MAX_FRAME_NUMBER;
+    cur_proc.nr_slot_rx  = slot_nr;
+    cur_proc.nr_slot_tx  = (absolute_slot + duration_rx_to_tx) % nb_slot_frame;
+    cur_proc.frame_rx    = (absolute_slot / nb_slot_frame) % MAX_FRAME_NUMBER;
+    cur_proc.frame_tx    = ((absolute_slot + duration_rx_to_tx) / nb_slot_frame) % MAX_FRAME_NUMBER;
+    cur_proc.hfn_rx      = (absolute_slot / nb_slot_frame) / MAX_FRAME_NUMBER;
+    cur_proc.hfn_tx      = ((absolute_slot + duration_rx_to_tx) / nb_slot_frame) / MAX_FRAME_NUMBER;
     if (UE->received_config_request) {
       if (UE->sl_mode == SL_MODE2_SUPPORTED) {
         NR_UE_MAC_INST_t *mac = get_mac_inst(UE->Mod_id);
         uint8_t pool_id = 0;
 
-        // Temporarily setting this to this initial NON_NR_SIDELINK_SLOT slot type.
-        // Later we should properly determine if the current slot is an NR_DOWNLINK_SLOT, NR_UPLINK_SLOT, or NR_MIXED_SLOT
-        curMsg.proc.rx_slot_type = sl_nr_ue_slot_select(sl_cfg, curMsg.proc.nr_slot_rx, TDD);
-        curMsg.proc.tx_slot_type = sl_nr_ue_slot_select(sl_cfg, curMsg.proc.nr_slot_tx, TDD);
+        cur_proc.rx_slot_type = sl_nr_ue_slot_select(sl_cfg, cur_proc.nr_slot_rx, TDD);
+        cur_proc.tx_slot_type = sl_nr_ue_slot_select(sl_cfg, cur_proc.nr_slot_tx, TDD);
 
         SL_ResourcePool_params_t *sl_tx_rsrc_pool = mac->SL_MAC_PARAMS->sl_TxPool[pool_id];
         uint16_t phy_map_sz_tx = ((sl_tx_rsrc_pool->phy_sl_bitmap.size << 3) - sl_tx_rsrc_pool->phy_sl_bitmap.bits_unused);
         bool sl_tx_slot = is_sl_slot(mac, &sl_tx_rsrc_pool->phy_sl_bitmap, phy_map_sz_tx, absolute_slot + duration_rx_to_tx);
         if (sl_tx_slot) {
           frameslot_t frame_slot_tx;
-          frame_slot_tx.frame = curMsg.proc.frame_tx;
-          frame_slot_tx.slot = curMsg.proc.nr_slot_tx;
+          frame_slot_tx.frame = cur_proc.frame_tx;
+          frame_slot_tx.slot = cur_proc.nr_slot_tx;
           validate_selected_sl_slot(mac, true, false, mac->SL_MAC_PARAMS->sl_TDD_config, frame_slot_tx);
-          curMsg.proc.tx_slot_type = NR_SIDELINK_SLOT;
+          cur_proc.tx_slot_type = NR_SIDELINK_SLOT;
         }
 
         SL_ResourcePool_params_t *sl_rx_rsrc_pool = mac->SL_MAC_PARAMS->sl_RxPool[pool_id];
@@ -1216,19 +1217,19 @@ void *UE_thread(void *arg)
         bool sl_rx_slot = is_sl_slot(mac, &sl_rx_rsrc_pool->phy_sl_bitmap, phy_map_sz_rx, absolute_slot);
         if (sl_rx_slot) {
           frameslot_t frame_slot_rx;
-          frame_slot_rx.frame = curMsg.proc.frame_rx;
-          frame_slot_rx.slot = curMsg.proc.nr_slot_rx;
+          frame_slot_rx.frame = cur_proc.frame_rx;
+          frame_slot_rx.slot = cur_proc.nr_slot_rx;
           validate_selected_sl_slot(mac, false, true, mac->SL_MAC_PARAMS->sl_TDD_config, frame_slot_rx);
-          curMsg.proc.rx_slot_type = NR_SIDELINK_SLOT;
+          cur_proc.rx_slot_type = NR_SIDELINK_SLOT;
         }
       } else {
-        curMsg.proc.rx_slot_type = nr_ue_slot_select(cfg, curMsg.proc.nr_slot_rx);
-        curMsg.proc.tx_slot_type = nr_ue_slot_select(cfg, curMsg.proc.nr_slot_tx);
+        cur_proc.rx_slot_type = nr_ue_slot_select(cfg, cur_proc.nr_slot_rx);
+        cur_proc.tx_slot_type = nr_ue_slot_select(cfg, cur_proc.nr_slot_tx);
       }
     }
     else {
-      curMsg.proc.rx_slot_type = NR_DOWNLINK_SLOT;
-      curMsg.proc.tx_slot_type = NR_DOWNLINK_SLOT;
+      cur_proc.rx_slot_type = NR_DOWNLINK_SLOT;
+      cur_proc.tx_slot_type = NR_DOWNLINK_SLOT;
     }
 
     int firstSymSamp = get_firstSymSamp(slot_nr, fp);
@@ -1256,7 +1257,7 @@ void *UE_thread(void *arg)
     const int readBlockSize = get_readBlockSize(slot_nr, fp) - iq_shift_to_apply;
     openair0_timestamp_t rx_timestamp;
     int tmp = nrue_ru_read(UE, &rx_timestamp, (void **)rxp, readBlockSize, fp->nb_antennas_rx);
-    metadata meta = {.slot =  curMsg.proc.nr_slot_rx, .frame =  curMsg.proc.frame_rx};
+    metadata meta = {.slot =  cur_proc.nr_slot_rx, .frame =  cur_proc.frame_rx};
     UEscopeCopyWithMetadata(UE, ueTimeDomainSamples, rxp[0] - firstSymSamp, sizeof(c16_t), 1, readBlockSize, 0, &meta);
     AssertFatal(readBlockSize == tmp, "read to rf board failed %d", tmp);
     struct timespec current_time;
@@ -1305,41 +1306,51 @@ void *UE_thread(void *arg)
       writeBlockSize = 0;
     }
 
-    if (curMsg.proc.nr_slot_rx == 0)
-      nr_ue_rrc_timer_trigger(UE->Mod_id, curMsg.proc.hfn_rx, curMsg.proc.frame_rx, curMsg.proc.gNB_id);
+    if (cur_proc.nr_slot_rx == 0)
+      nr_ue_rrc_timer_trigger(UE->Mod_id, cur_proc.hfn_rx, cur_proc.frame_rx, cur_proc.gNB_id);
 
-    // RX slot processing. We launch and forget.
-    notifiedFIFO_elt_t *newRx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), curMsg.proc.nr_slot_tx, NULL, UE_dl_processing);
-    nr_rxtx_thread_data_t *curMsgRx = (nr_rxtx_thread_data_t *)NotifiedFifoData(newRx);
-    /* not zeroing the whole message: 10 KB per slot and per UE are the search space configurations, that the scheduled
-       response writes entirely, up to nb_search_space */
-    curMsgRx->proc = curMsg.proc;
-    curMsgRx->UE = UE;
-    curMsgRx->writeBlockSize = 0;
-    curMsgRx->next_barrier = NULL;
-    curMsgRx->absolute_deadline_us = 0;
-    curMsgRx->ul_actors = NULL;
-    nr_phy_data_t *phy_data_rx = &curMsgRx->phy_data;
-    _Static_assert(offsetof(nr_phy_data_t, phy_pdcch_config) == 0, "phy_pdcch_config must be the first field");
-    phy_data_rx->phy_pdcch_config.nb_search_space = 0;
-    memset(&phy_data_rx->dlsch_config, 0, sizeof(*phy_data_rx) - offsetof(nr_phy_data_t, dlsch_config));
-    int ret = UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed, &sl_stats_printed);
-    if (ret != INT_MAX)
-      shiftForNextFrame = ret;
+    // RX slot processing. We launch and forget (or run inline without heap alloc/40KB zeroing when num_dl_actors == 0).
     if (num_dl_actors > 0) {
-      pushNotifiedFIFO(&dl_actors[curMsg.proc.nr_slot_rx % num_dl_actors].fifo, newRx);
+      notifiedFIFO_elt_t *newRx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), cur_proc.nr_slot_tx, NULL, UE_dl_processing);
+      nr_rxtx_thread_data_t *curMsgRx = (nr_rxtx_thread_data_t *)NotifiedFifoData(newRx);
+      curMsgRx->proc = cur_proc;
+      curMsgRx->UE = UE;
+      curMsgRx->writeBlockSize = 0;
+      curMsgRx->next_barrier = NULL;
+      curMsgRx->absolute_deadline_us = 0;
+      curMsgRx->ul_actors = NULL;
+      nr_phy_data_t *phy_data_rx = &curMsgRx->phy_data;
+      _Static_assert(offsetof(nr_phy_data_t, phy_pdcch_config) == 0, "phy_pdcch_config must be the first field");
+      phy_data_rx->phy_pdcch_config.nb_search_space = 0;
+      memset(&phy_data_rx->dlsch_config, 0, sizeof(*phy_data_rx) - offsetof(nr_phy_data_t, dlsch_config));
+      int ret = UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed, &sl_stats_printed);
+      if (ret != INT_MAX)
+        shiftForNextFrame = ret;
+      pushNotifiedFIFO(&dl_actors[cur_proc.nr_slot_rx % num_dl_actors].fifo, newRx);
     } else {
-      // inline: the actor thread is not there to free the message
-      newRx->processingFunc(curMsgRx);
-      delNotifiedFIFO_elt(newRx);
+      inline_rxMsg.proc = cur_proc;
+      inline_rxMsg.UE = UE;
+      inline_rxMsg.phy_data.phy_pdcch_config.nb_search_space = 0;
+      inline_rxMsg.phy_data.n_dlsch_codewords = 0;
+      inline_rxMsg.phy_data.dlsch[0].active = false;
+      inline_rxMsg.phy_data.dlsch[1].active = false;
+      inline_rxMsg.phy_data.sl_rx_action = 0;
+      for (int c = 0; c < inline_rxMsg.phy_data.num_csirs; c++)
+        inline_rxMsg.phy_data.csirs_vars[c].active = false;
+      inline_rxMsg.phy_data.num_csirs = 0;
+      inline_rxMsg.phy_data.csiim_vars.active = false;
+      int ret = UE_dl_preprocessing(UE, &inline_rxMsg.proc, tx_wait_for_dlsch, &inline_rxMsg.phy_data, &stats_printed, &sl_stats_printed);
+      if (ret != INT_MAX)
+        shiftForNextFrame = ret;
+      UE_dl_processing(&inline_rxMsg);
     }
 
     // apply new NTN timing information
     apply_ntn_config(UE,
                      fp,
-                     curMsg.proc.hfn_rx,
-                     curMsg.proc.frame_rx,
-                     curMsg.proc.nr_slot_rx,
+                     cur_proc.hfn_rx,
+                     cur_proc.frame_rx,
+                     cur_proc.nr_slot_rx,
                      &duration_rx_to_tx,
                      &timing_advance,
                      &ntn_koffset,
@@ -1347,10 +1358,10 @@ void *UE_thread(void *arg)
 
     // Start TX slot processing here. It runs in parallel with RX slot processing
     // in current code, DURATION_RX_TO_TX constant is the limit to get UL data to encode from a RX slot
-    notifiedFIFO_elt_t *newTx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), 0, 0, process_slot_tx_job);
-    nr_rxtx_thread_data_t *curMsgTx = NotifiedFifoData(newTx);
-    memset(curMsgTx, 0, sizeof(*curMsgTx));
-    curMsgTx->proc = curMsg.proc;
+    // processSlotTX never touches curMsgTx->phy_data, so allocate only the header portion (~128 bytes vs 40 KB)
+    notifiedFIFO_elt_t *newTx = newNotifiedFIFO_elt(sizeof(nr_tx_thread_data_t), 0, 0, process_slot_tx_job);
+    nr_tx_thread_data_t *curMsgTx = NotifiedFifoData(newTx);
+    curMsgTx->proc = cur_proc;
     curMsgTx->writeBlockSize = writeBlockSize;
     curMsgTx->proc.timestamp_tx = writeTimestamp;
     curMsgTx->UE = UE;

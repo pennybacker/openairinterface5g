@@ -198,11 +198,16 @@ int main(int argc, char **argv)
   oru.fronthaul = oru_fh_init(&oru.fh_config);
   AssertFatal(oru.fronthaul != NULL, "Cannot configure oru fronthaul, check your config file/cmdline");
 
-  LOG_I(PHY, "starting rfdevice\n");
-  ret = openair0_device_load(&ru->rfdevice, &ru->openair0_cfg);
-  AssertFatal(ret == 0, "RU %u: openair0_device_load() ret %d: cannot initialize rfdevice\n", ru->idx, ret);
-  ret = ru->rfdevice.trx_start_func(&ru->rfdevice);
-  AssertFatal(ret == 0, "RU %u: trx_start_func() ret %d: cannot start rfdevice\n", ru->idx, ret);
+  if (oru_fd_shm_enabled()) {
+    LOG_A(PHY, "[ORU_FD_SHM] Zero-FFT frequency-domain SHM mode enabled (skipping rfdevice)\n");
+    oru_fd_shm_server_init(fp, oru.prach_msg1_freq);
+  } else {
+    LOG_I(PHY, "starting rfdevice\n");
+    ret = openair0_device_load(&ru->rfdevice, &ru->openair0_cfg);
+    AssertFatal(ret == 0, "RU %u: openair0_device_load() ret %d: cannot initialize rfdevice\n", ru->idx, ret);
+    ret = ru->rfdevice.trx_start_func(&ru->rfdevice);
+    AssertFatal(ret == 0, "RU %u: trx_start_func() ret %d: cannot start rfdevice\n", ru->idx, ret);
+  }
 
   // Signal handler
   signal(SIGINT, sig_handler);
@@ -243,12 +248,14 @@ int main(int argc, char **argv)
                "south_read_thread",
                oru.south_core,
                OAI_PRIORITY_RT_MAX);
-  threadCreate(&oru.south_write_thread,
-               oru_south_write_thread,
-               (void *)&oru,
-               "south_write_thread",
-               oru.tx_write.core,
-               OAI_PRIORITY_RT_MAX);
+  if (!oru_fd_shm_enabled()) {
+    threadCreate(&oru.south_write_thread,
+                 oru_south_write_thread,
+                 (void *)&oru,
+                 "south_write_thread",
+                 oru.tx_write.core,
+                 OAI_PRIORITY_RT_MAX);
+  }
   for (int i = 0; i < oru.num_dl_read_threads; i++) {
     char thread_name[32];
     snprintf(thread_name, sizeof(thread_name), "north_read_%d", i);
@@ -278,7 +285,11 @@ int main(int argc, char **argv)
     pthread_join(oru.dl_read_threads[i], NULL);
   }
   pthread_join(oru.south_read_thread, NULL);
-  pthread_join(oru.south_write_thread, NULL);
+  if (oru_fd_shm_enabled()) {
+    oru_fd_shm_server_shutdown();
+  } else {
+    pthread_join(oru.south_write_thread, NULL);
+  }
 
   if (ru->threadPool) {
     abortTpool(ru->threadPool);

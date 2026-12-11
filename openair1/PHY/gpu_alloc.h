@@ -21,14 +21,30 @@
 #define PHY_GPU_ALLOC_H
 
 #include <stddef.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include "PHY/gpu_compat.h"
 
 #include "common/utils/assertions.h"
+
+static inline int gpu_use_daemon_host_mem(void)
+{
+  static int cached = -1;
+  if (cached < 0) {
+    cached = (access("/dev/shm/oai_ldpc_gpu", R_OK | W_OK) == 0) ? 1 : 0;
+  }
+  return cached;
+}
 
 /** @brief Allocate @p size bytes of pinned host memory with gpuHostAlloc() @p flags, or abort. */
 static inline void *gpu_host_alloc_or_fail(size_t size, unsigned int flags, const char *file, int line)
 {
   void *p = NULL;
+  if (gpu_use_daemon_host_mem()) {
+    int rc = posix_memalign(&p, 64, size ? size : 64);
+    AssertFatal(rc == 0 && p != NULL, "%s:%d: posix_memalign(%zu) failed\n", file, line, size);
+    return p;
+  }
   gpuError_t err = gpuHostAlloc(&p, size, flags);
   AssertFatal(err == gpuSuccess, "%s:%d: gpuHostAlloc(%zu) failed: %s\n", file, line, size, gpuGetErrorString(err));
   return p;
@@ -37,10 +53,23 @@ static inline void *gpu_host_alloc_or_fail(size_t size, unsigned int flags, cons
 /** @brief Return the device pointer aliasing the pinned host allocation @p host, or abort. */
 static inline void *gpu_host_get_device_pointer_or_fail(void *host, const char *file, int line)
 {
+  if (gpu_use_daemon_host_mem()) {
+    return host;
+  }
   void *dev = NULL;
   gpuError_t err = gpuHostGetDevicePointer(&dev, host, 0);
   AssertFatal(err == gpuSuccess, "%s:%d: gpuHostGetDevicePointer(%p) failed: %s\n", file, line, host, gpuGetErrorString(err));
   return dev;
+}
+
+static inline void gpu_host_free_compat(void *p)
+{
+  if (!p) return;
+  if (gpu_use_daemon_host_mem()) {
+    free(p);
+  } else {
+    gpuFreeHost(p);
+  }
 }
 
 /** @brief Allocate @p size bytes of device memory, or abort. */

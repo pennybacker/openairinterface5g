@@ -241,6 +241,18 @@ void time_source_iq_add(time_source_t *ts,
     time_source->iq_samples_per_second = iq_samples_per_second;
   AssertFatal(time_source->iq_samples_per_second == iq_samples_per_second, "unsupported change of value 'IQ samples per second'\n");
 
-  condsignal(&time_source->common);
+  const uint64_t samples_per_ms = time_source->iq_samples_per_second / 1000;
+  uint64_t ticks = 0;
+  if (samples_per_ms > 0 && time_source->iq_samples_count >= samples_per_ms) {
+    ticks = time_source->iq_samples_count / samples_per_ms;
+    time_source->iq_samples_count -= ticks * samples_per_ms;
+  }
+  void (*callback)(void *callback_data) = time_source->common.callback;
+  void *callback_data = time_source->common.callback_data;
   unlock(&time_source->common);
+
+  if (callback != NULL) {
+    for (uint64_t t = 0; t < ticks; t++)
+      callback(callback_data);
+  }
 }

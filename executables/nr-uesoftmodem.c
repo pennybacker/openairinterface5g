@@ -384,7 +384,8 @@ int main(int argc, char **argv)
     }
   }
 
-  nrue_init_openair0();
+  if (!nrue_fd_shm_enabled())
+    nrue_init_openair0();
 
   /* mlockall() makes every page resident, including the whole 8 MB stack of each thread: with tens of
      UEs in one process (simulation), that is gigabytes for no real-time gain */
@@ -404,7 +405,7 @@ int main(int argc, char **argv)
   }
 
   // FD-UE manages its own RF device; skip the regular RU start.
-  if (!get_nrUE_params()->use_ue_fd) {
+  if (!get_nrUE_params()->use_ue_fd && !nrue_fd_shm_enabled()) {
     // Launch a temporary high-priority thread to start the UE RU, ensuring radio library threads inherit this priority
     pthread_t ru_start_thread;
     threadCreate(&ru_start_thread, nrue_ru_start_thread, NULL, "ru_start_thread", -1, OAI_PRIORITY_RT_MAX);
@@ -412,7 +413,13 @@ int main(int argc, char **argv)
     AssertFatal(ret == 0, "pthread_join error %d, errno %d (%s)\n", ret, errno, strerror(errno));
   }
 
-  if (get_nrUE_params()->use_ue_fd) {
+  if (nrue_fd_shm_enabled()) {
+    PHY_VARS_NR_UE *UE_list[MAX_NUM_NR_UE_INST];
+    for (int inst = 0; inst < NB_UE_INST; inst++)
+      UE_list[inst] = nrPHY_vars_UE_g[inst][0];
+    LOG_I(PHY, "Initializing FD-SHM UE Group Thread for %d instance(s) ...\n", NB_UE_INST);
+    init_NR_UE_fd_shm(UE_list, NB_UE_INST);
+  } else if (get_nrUE_params()->use_ue_fd) {
     // Every instance is a client of one UE Low-PHY (one radio, one cell).
     PHY_VARS_NR_UE *UE_list[MAX_NUM_NR_UE_INST];
     for (int inst = 0; inst < NB_UE_INST; inst++)
@@ -441,9 +448,15 @@ int main(int argc, char **argv)
   LOG_W(NR_PHY, "Returned from ITTI signal handler\n");
   oai_exit = 1;
 
-  nrue_ru_stop();
+  if (!nrue_fd_shm_enabled())
+    nrue_ru_stop();
 
-  if (get_nrUE_params()->use_ue_fd) {
+  if (nrue_fd_shm_enabled()) {
+    PHY_VARS_NR_UE *UE_list[MAX_NUM_NR_UE_INST];
+    for (int inst = 0; inst < NB_UE_INST; inst++)
+      UE_list[inst] = nrPHY_vars_UE_g[inst][0];
+    term_NR_UE_fd_shm(UE_list, NB_UE_INST);
+  } else if (get_nrUE_params()->use_ue_fd) {
     PHY_VARS_NR_UE *UE_list[MAX_NUM_NR_UE_INST];
     for (int inst = 0; inst < NB_UE_INST; inst++)
       UE_list[inst] = nrPHY_vars_UE_g[inst][0];
