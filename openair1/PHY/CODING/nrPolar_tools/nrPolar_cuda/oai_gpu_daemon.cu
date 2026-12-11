@@ -1137,6 +1137,208 @@ __global__ void fd_chanmod_dl_kernel(const oai_fd_c16_t *__restrict__ dl_raw,
 static oai_fd_shm_region_t *g_fd_shm_host = nullptr;
 static oai_fd_shm_region_t *g_fd_shm_dev = nullptr;
 
+// GPU UL channel emulation + multi-UE combiner kernel:
+// Applies per-UE UL pathloss, TDL fading, fractional timing offset phase ramp, CFO phase ramp,
+// and AWGN, then sums all transmitting UEs into shm_dev->ul_comb_grid[ul_idx][sym][k].
+__global__ void fd_chanmod_ul_kernel(oai_fd_shm_region_t *__restrict__ shm_dev,
+                                     const int *__restrict__ ul_ids,
+                                     const uint16_t *__restrict__ ul_masks,
+                                     const oai_fd_chan_cfg_t *__restrict__ ul_cfgs,
+                                     int num_ul_ues,
+                                     uint64_t fs_key,
+                                     uint32_t ul_idx,
+                                     uint32_t n_sc,
+                                     float scs_hz,
+                                     float sym_dur_s)
+{
+  const uint32_t sym = blockIdx.x;
+  const uint32_t k = blockIdx.y * blockDim.x + threadIdx.x;
+  if (sym >= OAI_FD_SHM_SYMS_PER_SLOT || k >= n_sc) return;
+
+  const uint16_t sym_bit = (uint16_t)(1U << sym);
+  const float half_sc = 0.5f * (float)n_sc;
+  const float df = ((float)k - half_sc) * scs_hz;
+  const float time_s = (float)((fs_key % 2000000ULL) * 14ULL + sym) * sym_dur_s;
+  const uint32_t slot_lo = (uint32_t)fs_key;
+
+  float acc_r = 0.0f;
+  float acc_i = 0.0f;
+  float max_noise_std = 0.0f;
+  uint32_t noise_seed = 0x12345678U;
+
+  for (int a = 0; a < num_ul_ues; ++a) {
+    if ((ul_masks[a] & sym_bit) == 0U) continue;
+    const int ue_id = ul_ids[a];
+    const oai_fd_chan_cfg_t cfg = ul_cfgs[a];
+    const oai_fd_c16_t raw = shm_dev->ues[ue_id].ul_grid[ul_idx][sym][k];
+    float xr = (float)raw.r;
+    float xi = (float)raw.i;
+    if (xr == 0.0f && xi == 0.0f) continue;
+
+    const float pl_gain = (cfg.ul_pathloss_db != 0.0f) ? exp10f(-0.05f * cfg.ul_pathloss_db) : 1.0f;
+    float hr = pl_gain, hi = 0.0f;
+
+    const uint32_t model = cfg.ul_chan_model;
+    if (model >= OAI_FD_CHAN_TDL_A && model <= OAI_FD_CHAN_TDL_C) {
+      const int prof_idx = (int)(model - OAI_FD_CHAN_TDL_A);
+      hr = 0.0f;
+      hi = 0.0f;
+      const float mid_time_s = (float)((fs_key % 2000000ULL) * 14ULL + 7ULL) * sym_dur_s;
+      #pragma unroll
+      for (int t = 0; t < CHANMOD_NUM_TAPS; ++t) {
+        const float amp = c_tdl_profiles[prof_idx].amp[t] * pl_gain;
+        const float tau = c_tdl_profiles[prof_idx].delay_norm[t] * cfg.delay_spread_ns * 1e-9f;
+        uint32_t h_phi = chanmod_hash((cfg.rng_seed ^ 0xA5A55A5AU) ^ (uint32_t)(t * 0x27d4eb2dU + 0x165667b1U));
+        uint32_t h_psi = chanmod_hash(cfg.rng_seed ^ 0x3C6EF372U);
+        float phi0 = (h_phi >> 8) * (6.28318530718f / 16777216.0f);
+        float psi = (h_psi >> 8) * (6.28318530718f / 16777216.0f);
+        float theta = 6.28318530718f * ((float)t + 0.5f) / (float)CHANMOD_NUM_TAPS + psi;
+        float phase = phi0 + 6.28318530718f * cfg.doppler_hz * cosf(theta) * mid_time_s
+                      - 6.28318530718f * df * tau;
+        float s, c;
+        sincosf(phase, &s, &c);
+        hr += amp * c;
+        hi += amp * s;
+      }
+    }
+
+    // Apply fractional UL timing offset (phase ramp across subcarriers) + UL CFO (phase ramp across symbols)
+    if (cfg.ul_timing_offset_ns != 0.0f || cfg.ul_cfo_hz != 0.0f) {
+      float extra_phase = -6.28318530718f * df * (cfg.ul_timing_offset_ns * 1e-9f)
+                          + 6.28318530718f * cfg.ul_cfo_hz * time_s;
+      float es, ec;
+      sincosf(extra_phase, &es, &ec);
+      float nhr = hr * ec - hi * es;
+      float nhi = hr * es + hi * ec;
+      hr = nhr;
+      hi = nhi;
+    }
+
+    acc_r += hr * xr - hi * xi;
+    acc_i += hr * xi + hi * xr;
+
+    if (cfg.ul_snr_db > 0.0f) {
+      float nstd = 180.0f * pl_gain * exp10f(-0.05f * cfg.ul_snr_db);
+      if (nstd > max_noise_std) {
+        max_noise_std = nstd;
+        noise_seed = cfg.rng_seed ^ 0x55AA55AAU;
+      }
+    }
+  }
+
+  if (max_noise_std > 0.0f) {
+    float g0, g1;
+    chanmod_gauss2(noise_seed, slot_lo, (sym << 16) | k, g0, g1);
+    acc_r += max_noise_std * g0;
+    acc_i += max_noise_std * g1;
+  }
+
+  oai_fd_c16_t out_val;
+  out_val.r = clamp_i16(__float2int_rn(acc_r));
+  out_val.i = clamp_i16(__float2int_rn(acc_i));
+  shm_dev->ul_comb_grid[ul_idx][sym][k] = out_val;
+}
+
+static void chanmod_ul_worker_main(void)
+{
+  gpuStream_t stream = nullptr;
+  int *h_ul_ids = nullptr, *d_ul_ids = nullptr;
+  uint16_t *h_ul_masks = nullptr, *d_ul_masks = nullptr;
+  oai_fd_chan_cfg_t *h_ul_cfgs = nullptr, *d_ul_cfgs = nullptr;
+
+  gpuError_t err = gpuStreamCreateWithFlags(&stream, gpuStreamNonBlocking);
+  if (err == gpuSuccess) err = gpuHostAlloc((void **)&h_ul_ids, OAI_FD_SHM_MAX_UES * sizeof(int), gpuHostAllocMapped);
+  if (err == gpuSuccess) err = gpuHostGetDevicePointer((void **)&d_ul_ids, h_ul_ids, 0);
+  if (err == gpuSuccess) err = gpuHostAlloc((void **)&h_ul_masks, OAI_FD_SHM_MAX_UES * sizeof(uint16_t), gpuHostAllocMapped);
+  if (err == gpuSuccess) err = gpuHostGetDevicePointer((void **)&d_ul_masks, h_ul_masks, 0);
+  if (err == gpuSuccess) err = gpuHostAlloc((void **)&h_ul_cfgs, OAI_FD_SHM_MAX_UES * sizeof(oai_fd_chan_cfg_t), gpuHostAllocMapped);
+  if (err == gpuSuccess) err = gpuHostGetDevicePointer((void **)&d_ul_cfgs, h_ul_cfgs, 0);
+  if (err != gpuSuccess) {
+    fprintf(stderr, "[CHANMOD_UL] GPU alloc failed: %s\n", gpuGetErrorString(err));
+    return;
+  }
+
+  while (!g_stop) {
+    oai_fd_shm_region_t *shm = __atomic_load_n(&g_fd_shm_host, __ATOMIC_ACQUIRE);
+    oai_fd_shm_region_t *shm_dev = __atomic_load_n(&g_fd_shm_dev, __ATOMIC_ACQUIRE);
+    if (!shm || !shm_dev || __atomic_load_n(&shm->running, __ATOMIC_ACQUIRE) != 1U) {
+      usleep(50000);
+      continue;
+    }
+
+    __atomic_store_n(&shm->ul_chanmod_ready, 1U, __ATOMIC_RELEASE);
+    uint64_t last_done = __atomic_load_n(&shm->ul_chanmod_done_slot, __ATOMIC_ACQUIRE);
+    uint64_t stat_slots = 0, stat_gpu_ns = 0;
+    auto last_stat = std::chrono::steady_clock::now();
+
+    while (!g_stop && __atomic_load_n(&g_fd_shm_host, __ATOMIC_ACQUIRE) == shm &&
+           __atomic_load_n(&shm->running, __ATOMIC_ACQUIRE) == 1U) {
+      uint64_t req_slot = __atomic_load_n(&shm->ul_chanmod_req_slot, __ATOMIC_ACQUIRE);
+      if (req_slot == last_done || req_slot == 0ULL) {
+        uint32_t seq = __atomic_load_n(&shm->ul_chanmod_doorbell, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&shm->ul_chanmod_sleeping, 1U, __ATOMIC_SEQ_CST);
+        req_slot = __atomic_load_n(&shm->ul_chanmod_req_slot, __ATOMIC_SEQ_CST);
+        if ((req_slot == last_done || req_slot == 0ULL) && !g_stop &&
+            __atomic_load_n(&g_fd_shm_host, __ATOMIC_ACQUIRE) == shm) {
+          oai_fd_futex_wait(&shm->ul_chanmod_doorbell, seq, 5000000L);
+        }
+        __atomic_store_n(&shm->ul_chanmod_sleeping, 0U, __ATOMIC_RELEASE);
+        continue;
+      }
+
+      const uint32_t ul_idx = (uint32_t)(req_slot % OAI_FD_SHM_UL_RING_SLOTS);
+      const uint32_t n_sc = shm->n_sc_ul;
+      int num_ul = 0;
+      for (int u = 0; u < OAI_FD_SHM_MAX_UES; ++u) {
+        if (__atomic_load_n(&shm->ues[u].state, __ATOMIC_ACQUIRE) != OAI_FD_UE_ACTIVE) continue;
+        if (shm->ues[u].ul_abs_slot[ul_idx] != req_slot) continue;
+        uint16_t mask = __atomic_load_n(&shm->ues[u].ul_sym_mask[ul_idx], __ATOMIC_ACQUIRE);
+        if (mask == 0U) continue;
+        h_ul_ids[num_ul] = u;
+        h_ul_masks[num_ul] = mask;
+        h_ul_cfgs[num_ul] = shm->ues[u].chan;
+        num_ul++;
+      }
+
+      auto tg0 = std::chrono::steady_clock::now();
+      if (num_ul == 0) {
+        memset(shm->ul_comb_grid[ul_idx], 0, sizeof(shm->ul_comb_grid[ul_idx]));
+      } else {
+        const float scs_hz = (shm->slots_per_frame == 20) ? 30000.0f : 15000.0f;
+        const float sym_dur_s = 0.01f / (float)(shm->slots_per_frame * OAI_FD_SHM_SYMS_PER_SLOT);
+        dim3 grid(OAI_FD_SHM_SYMS_PER_SLOT, (n_sc + 255U) / 256U);
+        fd_chanmod_ul_kernel<<<grid, 256, 0, stream>>>(
+            shm_dev, d_ul_ids, d_ul_masks, d_ul_cfgs,
+            num_ul, req_slot, ul_idx, n_sc, scs_hz, sym_dur_s);
+        gpuStreamSynchronize(stream);
+      }
+      auto tg1 = std::chrono::steady_clock::now();
+      stat_gpu_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(tg1 - tg0).count();
+      stat_slots++;
+
+      __atomic_store_n(&shm->ul_comb_abs_slot[ul_idx], req_slot, __ATOMIC_RELEASE);
+      __atomic_store_n(&shm->ul_chanmod_done_slot, req_slot, __ATOMIC_RELEASE);
+      last_done = req_slot;
+
+      if (std::chrono::duration_cast<std::chrono::seconds>(tg1 - last_stat).count() >= 1) {
+        if (stat_slots > 0) {
+          shm->daemon_telem.chanmod_ul_gpu_us = (float)((double)stat_gpu_ns / (double)stat_slots / 1000.0);
+        }
+        stat_slots = stat_gpu_ns = 0;
+        last_stat = tg1;
+      }
+    }
+    if (__atomic_load_n(&g_fd_shm_host, __ATOMIC_ACQUIRE) == shm) {
+      __atomic_store_n(&shm->ul_chanmod_ready, 0U, __ATOMIC_RELEASE);
+    }
+  }
+
+  gpuStreamDestroy(stream);
+  gpuFreeHost(h_ul_ids);
+  gpuFreeHost(h_ul_masks);
+  gpuFreeHost(h_ul_cfgs);
+}
+
 static void chanmod_worker_main(void)
 {
   init_tdl_profiles_gpu();
@@ -1231,6 +1433,7 @@ static void chanmod_worker_main(void)
       if (sym_mask != 0U) {
         for (int u = 0; u < OAI_FD_SHM_MAX_UES; ++u) {
           if (__atomic_load_n(&shm->ues[u].state, __ATOMIC_ACQUIRE) == OAI_FD_UE_ACTIVE) {
+            if (shm->ues[u].chan.dl_sleep != 0U) continue;
             h_active_ids[num_active] = u;
             h_cfgs[num_active] = shm->ues[u].chan;
             num_active++;
@@ -1287,10 +1490,17 @@ static void chanmod_worker_main(void)
           }
         }
         if (stat_slots > 0) {
+          float avg_gpu = (float)((double)stat_gpu_ns / (double)stat_slots / 1000.0);
+          float avg_tot = (float)((double)stat_tot_ns / (double)stat_slots / 1000.0);
+          shm->daemon_telem.active_ues = (uint32_t)((double)stat_ues_sum / (double)stat_slots + 0.5);
+          shm->daemon_telem.chanmod_dl_gpu_us = avg_gpu;
+          shm->daemon_telem.chanmod_dl_tot_us = avg_tot;
+          struct timespec ts_now;
+          clock_gettime(CLOCK_MONOTONIC, &ts_now);
+          shm->daemon_telem.last_update_ns = (uint64_t)ts_now.tv_sec * 1000000000ULL + (uint64_t)ts_now.tv_nsec;
           fprintf(stdout, "[CHANMOD] %lu DL slots, avg %.1f active UEs, avg_gpu=%.1f us, avg_total=%.1f us\n",
                   (unsigned long)stat_slots, (double)stat_ues_sum / (double)stat_slots,
-                  (double)stat_gpu_ns / (double)stat_slots / 1000.0,
-                  (double)stat_tot_ns / (double)stat_slots / 1000.0);
+                  (double)avg_gpu, (double)avg_tot);
           fflush(stdout);
         }
         stat_slots = stat_ues_sum = stat_gpu_ns = stat_tot_ns = 0;
@@ -1410,9 +1620,10 @@ int main(int argc, char **argv)
           sizeof(PolarShmRegion) / (1024.0 * 1024.0), NBUF);
   fflush(stdout);
 
-  // Start companion PDSCH LDPC and FD channel emulation worker threads sharing this CUDA/HIP context
+  // Start companion PDSCH LDPC and FD DL/UL channel emulation worker threads sharing this CUDA/HIP context
   std::thread ldpc_thread(ldpc_worker_main, std::string(LDPC_SHM_NAME));
   std::thread chanmod_thread(chanmod_worker_main);
+  std::thread chanmod_ul_thread(chanmod_ul_worker_main);
 
   uint32_t synced_params = 0;
   bool fep_synced = false;
@@ -1741,6 +1952,12 @@ int main(int argc, char **argv)
         double avg_in = total_batches ? (double)sum_in_ns / (1000.0 * total_batches) : 0.0;
         double avg_gpu = total_batches ? (double)sum_gpu_ns / (1000.0 * total_batches) : 0.0;
         double avg_out = total_batches ? (double)out_ns / (1000.0 * total_batches) : 0.0;
+        oai_fd_shm_region_t *fd_host = __atomic_load_n(&g_fd_shm_host, __ATOMIC_ACQUIRE);
+        if (fd_host) {
+          fd_host->daemon_telem.pdcch_gpu_us = (float)avg_gpu;
+          fd_host->daemon_telem.pdcch_avg_ues = (float)avg_ues;
+          fd_host->daemon_telem.pdcch_batches_sec = (uint32_t)(total_batches / 2ULL);
+        }
         fprintf(stdout, "[GPU_DAEMON] active_ues=%d batches=%lu cands=%lu fused=%lu avg_cands=%.1f avg_ues=%.1f in=%.1fus gpu=%.1fus out=%.1fus\n",
                 active_ues, (unsigned long)total_batches, (unsigned long)total_cands, (unsigned long)total_fused_reqs,
                 avg_batch, avg_ues, avg_in, avg_gpu, avg_out);
@@ -1760,6 +1977,7 @@ int main(int argc, char **argv)
   polar_futex_wake_one(&waker_doorbell);
   if (waker_thread.joinable()) waker_thread.join();
   if (ldpc_thread.joinable()) ldpc_thread.join();
+  if (chanmod_ul_thread.joinable()) chanmod_ul_thread.join();
   if (chanmod_thread.joinable()) chanmod_thread.join();
   for (int b = 0; b < NBUF; ++b) {
     if (__atomic_load_n(&buf_state[b], __ATOMIC_ACQUIRE) == 1U) gpuStreamSynchronize(stream[b]);

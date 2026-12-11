@@ -1270,19 +1270,43 @@ static void ul_fft_pool_task(void *args)
     const uint32_t n_sc = g_fd_shm->n_sc_ul;
     const uint16_t sym_bit = (uint16_t)(1U << item->symbol);
     c16_t *out = &item->ant_fft[0];
-    memset(out, 0, (size_t)n_sc * sizeof(c16_t));
-    for (int u = 0; u < OAI_FD_SHM_MAX_UES; u++) {
-      oai_fd_ue_slot_t *us = &g_fd_shm->ues[u];
-      if (__atomic_load_n(&us->state, __ATOMIC_ACQUIRE) != OAI_FD_UE_ACTIVE)
-        continue;
-      if (us->ul_abs_slot[ul_idx] != fs_key)
-        continue;
-      if ((__atomic_load_n(&us->ul_sym_mask[ul_idx], __ATOMIC_ACQUIRE) & sym_bit) == 0)
-        continue;
-      const oai_fd_c16_t *src = us->ul_grid[ul_idx][item->symbol];
-      for (uint32_t k = 0; k < n_sc; k++) {
-        out[k].r = fd_sat16((int32_t)out[k].r + (int32_t)src[k].r);
-        out[k].i = fd_sat16((int32_t)out[k].i + (int32_t)src[k].i);
+    bool gpu_ul_ok = false;
+    if (__atomic_load_n(&g_fd_shm->chanmod_enabled, __ATOMIC_ACQUIRE)
+        && __atomic_load_n(&g_fd_shm->ul_chanmod_ready, __ATOMIC_ACQUIRE)) {
+      if (__atomic_load_n(&g_fd_shm->ul_comb_abs_slot[ul_idx], __ATOMIC_ACQUIRE) != fs_key) {
+        __atomic_store_n(&g_fd_shm->ul_chanmod_req_slot, fs_key, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_fd_shm->ul_chanmod_doorbell, 1U, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&g_fd_shm->ul_chanmod_sleeping, __ATOMIC_SEQ_CST))
+          oai_fd_futex_wake_one(&g_fd_shm->ul_chanmod_doorbell);
+        struct timespec tw0, tw1;
+        clock_gettime(CLOCK_MONOTONIC, &tw0);
+        while (__atomic_load_n(&g_fd_shm->ul_chanmod_done_slot, __ATOMIC_ACQUIRE) != fs_key) {
+          clock_gettime(CLOCK_MONOTONIC, &tw1);
+          long el_ns = (tw1.tv_sec - tw0.tv_sec) * 1000000000L + (tw1.tv_nsec - tw0.tv_nsec);
+          if (el_ns > 250000L)
+            break;
+        }
+      }
+      if (__atomic_load_n(&g_fd_shm->ul_comb_abs_slot[ul_idx], __ATOMIC_ACQUIRE) == fs_key) {
+        memcpy(out, g_fd_shm->ul_comb_grid[ul_idx][item->symbol], (size_t)n_sc * sizeof(c16_t));
+        gpu_ul_ok = true;
+      }
+    }
+    if (!gpu_ul_ok) {
+      memset(out, 0, (size_t)n_sc * sizeof(c16_t));
+      for (int u = 0; u < OAI_FD_SHM_MAX_UES; u++) {
+        oai_fd_ue_slot_t *us = &g_fd_shm->ues[u];
+        if (__atomic_load_n(&us->state, __ATOMIC_ACQUIRE) != OAI_FD_UE_ACTIVE)
+          continue;
+        if (us->ul_abs_slot[ul_idx] != fs_key)
+          continue;
+        if ((__atomic_load_n(&us->ul_sym_mask[ul_idx], __ATOMIC_ACQUIRE) & sym_bit) == 0)
+          continue;
+        const oai_fd_c16_t *src = us->ul_grid[ul_idx][item->symbol];
+        for (uint32_t k = 0; k < n_sc; k++) {
+          out[k].r = fd_sat16((int32_t)out[k].r + (int32_t)src[k].r);
+          out[k].i = fd_sat16((int32_t)out[k].i + (int32_t)src[k].i);
+        }
       }
     }
     for (int a = 1; a < nb_rx; a++) {

@@ -695,6 +695,7 @@ static void fd_shm_write_slot(nr_ue_fd_ifdevice_t *dev,
   if (mask) {
     us->ul_abs_slot[ul_idx] = fs_key;
     __atomic_store_n(&us->ul_sym_mask[ul_idx], mask, __ATOMIC_RELEASE);
+    us->telem.ul_tx_slots++;
   }
 }
 
@@ -928,6 +929,24 @@ static void *UE_fd_shm_group_thread(void *arg)
         processSlotTX(&inline_txMsg);
         stream_status[u] = STREAM_STATUS_SYNCED;
         tx_wait_for_dlsch[u][slot_tx] = 0;
+        if ((absolute_slot % 100ULL) == 0ULL && f->ue_slot >= 0) {
+          oai_fd_ue_telemetry_t *tm = &shm->ues[f->ue_slot].telem;
+          NR_UE_MAC_INST_t *mac = get_mac_inst(UE->Mod_id);
+          if (mac) {
+            tm->crnti = (uint32_t)mac->crnti;
+            tm->mac_state = (uint32_t)mac->state;
+          }
+          tm->ssb_rsrp_dbm = (int32_t)UE->measurements.ssb_rsrp_dBm[0];
+          tm->ssb_sinr_db = (float)UE->measurements.ssb_sinr_dB[0];
+          tm->dlsch_rx = (uint32_t)UE->dlsch_received[0];
+          tm->dlsch_err = (uint32_t)UE->dlsch_errors[0];
+          tm->dlsch_fer = (uint32_t)UE->dlsch_fer[0];
+          tm->timing_advance = (int32_t)UE->timing_advance;
+          struct timespec ts_now;
+          clock_gettime(CLOCK_MONOTONIC, &ts_now);
+          tm->last_update_ns = (uint64_t)ts_now.tv_sec * 1000000000ULL + (uint64_t)ts_now.tv_nsec;
+          __atomic_fetch_add(&tm->seq, 1U, __ATOMIC_RELEASE);
+        }
       }
       continue;
     }
@@ -1069,6 +1088,8 @@ void init_NR_UE_fd_shm(PHY_VARS_NR_UE **UE_list, int num_ues)
                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         shm->ues[i].pid = my_pid;
         shm->ues[i].prach_valid = 0;
+        memset(&shm->ues[i].chan, 0, sizeof(shm->ues[i].chan));
+        memset(&shm->ues[i].telem, 0, sizeof(shm->ues[i].telem));
         for (int s = 0; s < OAI_FD_SHM_UL_RING_SLOTS; s++)
           shm->ues[i].ul_sym_mask[s] = 0;
         if (chan_mix) {
