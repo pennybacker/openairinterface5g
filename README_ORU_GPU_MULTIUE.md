@@ -9,16 +9,17 @@ This branch (`feat/oru-ocudu-gpu-chanmod`, rebased onto `origin/develop`) implem
   - IQ compression: **Uncompressed 16-bit (`none`)** and **BFP9** (dynamic `udCompHdr` for DL, UL, and PRACH).
 - **Zero-FFT Frequency-Domain SHM v3 (`/dev/shm/oai_oru_fd`):**
   - Bypasses DL/UL OFDM IFFT/FFT between `nr-oru` and `nr-uesoftmodem` by exchanging frequency-domain resource grids directly in POSIX shared memory.
-  - Dynamically sized, 64-byte-aligned layout computed from cell bandwidth and `max_ues` (~220 MiB at 20 MHz / 384 UEs, scaling automatically up to 100 MHz).
+  - Dynamically sized, 64-byte-aligned layout computed from cell bandwidth and `max_ues` (~220 MiB at 20 MHz / 384 UEs; ~3.76 GiB at 100 MHz / 1,280 UEs), with per-symbol 273-PRB active bitmasks (`off_dl_rb_mask`, `ul_rb_mask`) so empty symbols and unscheduled PRBs are skipped end-to-end.
   - Built-in **live per-UE channel control** (DL & UL models, SNR, pathloss, delay spread, Doppler, UL timing offset, UL CFO, DRX/sleep) and **live per-UE & GPU daemon telemetry** exposed in SHM with zero process restart.
 - **Unified GPU Daemon (`oai_gpu_daemon`):**
   - Zero-copy `cudaHostRegister` mapping on `/dev/shm/oai_oru_fd`.
-  - **DL GPU channel emulation (`fd_chanmod_dl_kernel`):** per-UE 3GPP TDL-A/B/C + Jakes Doppler + AWGN with once-per-slot $H_{u,k}$ reuse.
-  - **UL GPU channel emulation & combiner (`fd_chanmod_ul_kernel`):** per-UE UL TDL-A/B/C + pathloss + fractional timing offset + CFO + AWGN, coherently summed into the O-RU UL grid (`~7 µs` GPU).
-  - **Fused GPU PDCCH Polar (`pdcch_polar_worker.cu`):** DMRS channel estimation, 2-stage energy/DMRS-coherence gating, Fast-SSC Polar SC + CRC24C, pipelined 2-phase multi-UE batching.
-  - **Shared GPU PDSCH LDPC (`pdsch_ldpc_worker.cu`):** multi-UE batched LDPC decode over `/dev/shm/oai_ldpc_gpu` (`384` UEs, `512` HARQ contexts per process).
+  - **DL GPU channel emulation (`fd_chanmod_dl_kernel`):** per-UE 3GPP TDL-A/B/C + Jakes Doppler + zero-SFU Irwin-Hall AWGN with empty-symbol skip, compacted active-PRB dispatch, and once-per-slot $H_{u,k}$ reuse.
+  - **UL channel emulation & combiner (`chanmod_ul_worker_main` / TDD reciprocity):** shares a compact L2-resident tap-domain cache (`RecipTapEntry`, 160 B/UE) from DL to a dedicated Cortex-X925 UL thread, evaluating $H_{u,k}^{\text{UL}} = H_{u,k}^{\text{DL}}$ via O(1) subcarrier phasor stepping + Irwin-Hall AWGN (`16.2–24.8 µs` at 512 UEs / 100 MHz with zero GPU contention).
+  - **Fused GPU PDCCH Polar (`pdcch_polar_worker.cu`):** DMRS channel estimation, 2-stage energy/DMRS-coherence gating, Fast-SSC Polar SC + CRC24C, pipelined 2-phase multi-UE batching. When `OAI_FD_CHANMOD=0`, a UE-side cached 5-instruction PRB bitmask filter (`dci_nr_gpu.c`) + lock-free shared SHM per-slot Polar candidate cache (`/dev/shm/oai_polar_gpu`) cuts GPU PDCCH work by >140× (`9–27%` GPU at 1,280 UEs).
+  - **Shared GPU PDSCH LDPC (`pdsch_ldpc_worker.cu`):** multi-UE batched LDPC decode over `/dev/shm/oai_ldpc_gpu` (up to `1,280` UEs, `LDPC_SHM_MAX_C = 40` for uncapped 100 MHz 256QAM, `512` HARQ contexts per process).
 - **Multi-UE `nr-uesoftmodem` (`--num-ues K`):**
-  - Runs up to `K <= 16` UEs per process on a shared group thread (`UE_fd_shm_group_thread`), skipping `mlockall()` for `K > 1` (`20–29 MiB/UE` RSS at 20 MHz) and scaling to **320 / 320 simultaneous PDU-attached UEs** on an NVIDIA DGX Spark (`aarch64`, 20 cores, GB10 `sm_121`, CUDA 13.0).
+  - Runs up to `K <= 32` UEs per process on a shared group thread (`UE_fd_shm_group_thread`), skipping `mlockall()` for `K > 1` (`20–29 MiB/UE` RSS at 20 MHz, ~65 MiB/UE at 100 MHz).
+  - Scales to **320 / 320 simultaneous PDU-attached UEs** on a single NVIDIA DGX Spark (`20 MHz`, `CHANMOD=1`) and up to **1,280 / 1,280 active UEs (728 PDU-attached at `CHANMOD=0`; 512/512 active & 450/512 DL / 369/512 DL+UL PDU-attached at `100 MHz` `CHANMOD=1`)** across a two-node DGX Spark split over 10 GbE VLAN 177.
 
 ---
 
@@ -31,14 +32,14 @@ O-RAN 7.2x gNB / O-DU (Ethernet or veth ocudu_du <-> oai_oru; 20–100 MHz, 1T1R
 OAI nr-oru  (OAI_ORU_FD_SHM=1 OAI_FD_CHANMOD=1)
    │  Bypasses DL/UL OFDM IFFT/FFT; writes raw DL grid & reads GPU-combined UL grid
    ▼
-/dev/shm/oai_oru_fd  (FD-SHM v3: dynamic 64B-aligned layout, up to 384 UEs)
+/dev/shm/oai_oru_fd  (FD-SHM v3: dynamic 64B-aligned layout, up to 1,280 UEs, per-PRB bitmasks)
    ├──► oai_gpu_daemon (zero-copy cudaHostRegister on /oai_oru_fd)
-   │      • fd_chanmod_worker.cu:  DL + UL per-UE 3GPP TDL-A/B/C + Doppler + CFO + TA + AWGN
-   │      • pdcch_polar_worker.cu: fused PDCCH DMRS chest, 2-stage gating, Fast-SSC Polar + CRC24C
-   │      • pdsch_ldpc_worker.cu:  multi-UE PDSCH LDPC decode (/dev/shm/oai_ldpc_gpu)
-   └──► nr-uesoftmodem (--num-ues K, K <= 16 per process, 1 netns per group)
-          • Shared group thread (UE_fd_shm_group_thread), zero-copy PDCCH IQ, zero-malloc inline TX
-          • Pipelined 2-phase multi-UE GPU PDCCH batching
+   │      • fd_chanmod_worker.cu:  DL GPU + TDD-reciprocal UL per-UE 3GPP TDL-A/B/C + Doppler + AWGN
+   │      • pdcch_polar_worker.cu: fused PDCCH DMRS chest, 2-stage gating, Fast-SSC Polar + SHM slot cache
+   │      • pdsch_ldpc_worker.cu:  multi-UE PDSCH LDPC decode (/dev/shm/oai_ldpc_gpu, max C=40)
+   └──► nr-uesoftmodem (--num-ues K, K <= 32 per process, 1 netns per group)
+          • Shared group thread (UE_fd_shm_group_thread), zero-copy PDCCH IQ, UE-side PRB bitmask filter
+          • Pipelined 2-phase multi-UE GPU PDCCH batching (+ lock-free SHM cache reads when CHANMOD=0)
           • Periodic per-UE PHY/MAC telemetry updates (~50 ms) to /oai_oru_fd
 ```
 
@@ -188,7 +189,7 @@ int main(void) {
 | :--- | :--- | :--- |
 | `OAI_ORU_FD_SHM=1` | `0` | Enable zero-FFT frequency-domain POSIX SHM v3 bridge (`/dev/shm/oai_oru_fd`) |
 | `OAI_FD_CHANMOD=1` | `0` | Enable GPU per-UE DL + UL channel emulation via `oai_gpu_daemon` |
-| `OAI_FD_MAX_UES` | `384` | Maximum UE slots allocated in `/dev/shm/oai_oru_fd` (up to `384`) |
+| `OAI_FD_MAX_UES` | `1280` | Maximum UE slots allocated in `/dev/shm/oai_oru_fd` (up to `1280`) |
 | `OAI_FD_PCI` | `0` | Physical Cell ID advertised in `oai_fd_shm_header_t.pci` |
 
 ### `nr-uesoftmodem`
@@ -196,12 +197,17 @@ int main(void) {
 | :--- | :--- | :--- |
 | `OAI_ORU_FD_SHM=1` | `0` | Attach to `/dev/shm/oai_oru_fd` instead of RF/time-domain I/Q |
 | `CUDA_VISIBLE_DEVICES=""` | — | Prevent `nr-uesoftmodem` processes from creating per-process CUDA contexts (saves ~300 MiB/proc) |
-| `OAI_FD_CHAN_MIX=1` | `0` | Assign heterogeneous per-UE 3GPP TDL-A/B/C + Doppler + SNR profiles automatically |
+| `OAI_FD_CHAN_MIX=1` | `0` | Assign heterogeneous per-UE 3GPP TDL-A/B/C + Doppler + SNR profiles automatically (both DL & reciprocal UL) |
+| `OAI_FD_UL_CHAN_MIX` | `1` *(if `CHAN_MIX=1`)* | Set `0` to keep UL ideal when `OAI_FD_CHAN_MIX=1`; `1` mirrors DL model/SNR/pathloss on UL via TDD reciprocity |
 | `OAI_FD_CHAN_MODEL` | `none` | Initial DL channel model override: `none`/`ideal`, `awgn`, `tdl-a`, `tdl-b`, `tdl-c` |
 | `OAI_FD_SNR_DB` | `30.0` | Initial DL SNR in dB (e.g., `15`, `20`, `25`) |
 | `OAI_FD_PATHLOSS_DB` | `0.0` | Initial DL pathloss in dB (`0` = unity gain) |
 | `OAI_FD_DS_NS` | `100.0` | Initial RMS delay spread in ns (e.g., `30`, `100`, `300`) |
 | `OAI_FD_DOPPLER_HZ` | `5.0` | Initial max Doppler shift in Hz (e.g., `5`, `30`, `100`) |
+| `OAI_FD_UL_CHAN_MODEL` | `0` | Optional explicit UL channel model override (`0`–`4`) |
+| `OAI_FD_UL_SNR_DB` | `0.0` | Optional explicit UL SNR override in dB (`<= 0` disables UL AWGN) |
+| `OAI_FD_UL_PATHLOSS_DB` | `0.0` | Optional explicit UL pathloss override in dB |
+| `OAI_FD_UL_TA_NS` / `OAI_FD_UL_CFO_HZ` | `0.0` | Optional UL fractional timing offset (ns) and CFO (Hz) overrides |
 | `OAI_POLAR_SHM_NAME` | `/oai_polar_gpu` | Optional override for the Polar GPU SHM segment name |
 
 ---
@@ -264,7 +270,7 @@ sleep 4
 ```
 
 ### 6.2 Launch Multi-UE Groups
-Each `nr-uesoftmodem` process runs `K` UEs (`K <= 16`, bounded by `LDPC_SHM_MAX_HARQ = 512 = 16 × 32`) inside its own Linux network namespace (`ueg<G>`):
+Each `nr-uesoftmodem` process runs `K` UEs (`K <= 32`, bounded by `POLAR_CLIENT_MAX_LOCAL_UES = 32`; `K <= 16` recommended for heavy concurrent PDSCH HARQ traffic within `LDPC_SHM_MAX_HARQ = 512`) inside its own Linux network namespace (`ueg<G>`):
 
 ```bash
 sudo ip netns add ueg1 2>/dev/null || true
@@ -359,11 +365,62 @@ sudo pkill -9 -x "oai_gpu_daemon|nr-oru|gnb" 2>/dev/null || true
 
 ---
 
-## 8. Known Gotchas & Troubleshooting
+## 8. Two-Node DGX Spark Results (100 MHz, BFP9, Uncapped 256QAM)
 
-- **`Illegal_UE` on Registration:** `oai-nrf` was restarted without restarting `oai-udr`, `oai-udm`, and `oai-ausf`. Always restart all 6 NFs after `oai-nrf`.
-- **OFH UL desync (`missed incoming User-Plane uplink messages`):** Caused by OS scheduling jitter starving `nr-oru` or `gnb`. Use `nice -n -10` on `nr-oru`, `oai_gpu_daemon`, and `gnb`, and isolate `nr-oru` / `gnb` onto dedicated cores.
+Offloading OCUDU `gnb` and the 5G Core (Open5GS v2.7.6) onto a second DGX Spark node removes the single-host gNB FAPI/MAC ceiling (`320` UEs) and frees all 20 cores on the O-RU/UE host.
+
+### 8.1 Two-Node Topology & CPU Pinning
+- **Fronthaul Link:** 10 GbE ConnectX SR-IOV VF (`enp1s0f0v0`, hardware VF **VLAN 177**, MTU `9000`) between `spark-viterbi` (`10.10.0.2`) and `spark-shannon` (`10.10.0.1`), synchronized to a shared PTP grandmaster.
+- **Cell Configuration:** `100 MHz` (`273` PRBs, `3600 MHz` n78, `μ=1`, `dl_ssb_arfcn=637344`, `--ssb 190`), `1T1R`, TDD `DDDDDDDSUU` (`7D-2U`, `tdd_period=6`), dynamic **BFP9** compression (`compr_bitwidth: 9`), uncapped **`qam256`**, `sr_period_ms: 40`, `csi_rs_period: 80`, `nof_cell_sr_res: 64–80`, `max_pucchs_per_slot: 120–124`.
+- **Node 1 (`spark-viterbi` — O-DU/gNB + 5GC):**
+  - OCUDU `gnb`: pinned to all 10 Cortex-X925 cores (`5-9,15-19`), `timing_cpu: 19`, `txrx_cpus: [18]`, `enable_busy_waiting: true`.
+  - Dedicated `open5gs_multiue` Docker container (`10.46.0.0/21`, `max.ue: 2048`, 1,280 subscribers): pinned to Cortex-A725 cores `0-4,10-14` so 5GC never preempts `ru_timing`.
+- **Node 2 (`spark-shannon` — O-RU + GPU Daemon + Multi-UE):**
+  - OAI `nr-oru` (native DPDK `mlx5_pci` on `0000:01:00.2`): cores `9-12` (`ul_worker_cores = [9]` on Cortex-X925, `rx_core = 11`, `north_cores = [12]`, `south_core = 10`).
+  - `oai_gpu_daemon`: 3 Cortex-X925 cores (`6-8`) — gives `pdcch_polar_worker`, `waker_thread`, and `chanmod_ul_worker_main` contention-free cores.
+  - Multi-UE `nr-uesoftmodem` groups: 13 cores (`0-5,13-19`: 7 A725 + 6 X925).
+
+### 8.2 Full Per-UE Channel Emulation (`100 MHz`, BFP9, Uncapped `qam256`, `OAI_FD_CHANMOD=1`)
+
+Sparse per-symbol/per-PRB bitmasking (`off_dl_rb_mask`, `ul_rb_mask`), compacted `d_active_rbs[]` GPU dispatch, zero-SFU Irwin-Hall AWGN, and UE-side empty-PDCCH bypass reduced 512-UE / 100 MHz `fd_chanmod_dl_kernel` time by **5.3–10×** (`922.1 µs` → `91–173 µs`). Enabling **TDD Reciprocity UL channel emulation** via the 100 KiB L2-resident tap cache (`RecipTapEntry`) + O(1) subcarrier phasor stepping adds full per-UE UL TDL-A/B/C + AWGN in **`16.2–24.8 µs`** on CPU with zero GPU contention.
+
+| Mode & Tier | Active / C-RNTI / PDU-Attached | `dl_gpu` (`fd_chanmod`) | `ul_gpu` / UL Combiner | `pdcch` / GPU Util | `nr-oru` UL Avg / Max (Margin) | Remote `gnb` | `iperf3` TCP (DL / UL) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **DL TDL+AWGN — 64 UEs** (`8×8`) | 64 / 64 / **64** | 76.5 µs *(83% empty)* | 19.8 µs | 71.6 µs / — | 15.8 µs / 37.4 µs (55.7% PASS) | 0 missed UL | **31.3 / 11.5 Mbps** |
+| **DL TDL+AWGN — 512 UEs** (`64×8`, pre-sparse) | 512 / 393 / 208 | 922.1 µs *(drops)* | 23.1 µs | 286–329 µs / 77% | 18.3 µs / 476 µs | 170% CPU | — |
+| **DL TDL+AWGN — 512 UEs** (`64×8`, sparse PRB) | **512 / 512 / 450** *(g1–49: 100%)* | **173.0 µs** *(91 µs idle)* | **9.2–10.8 µs** | 132–143 µs / 58% | **15.8 µs / 61.1 µs (55.7% PASS)** | 178% CPU, 10.1 GiB | 6.34 / 4.59 Mbps |
+| **DL+UL Reciprocal — 64 UEs** (`8×8`) | 64 / 64 / **64** | 23–25 µs | **11.7–14.3 µs** | 69.3 µs / — | 15.8 µs / 37.4 µs (55.7% PASS) | **0 missed UL, 0 RLF** | **24.6 Mbps** DL / **5.42** (AWGN) & **2.88 Mbps** (45 Hz TDL-A) UL |
+| **DL+UL Reciprocal — 512 UEs** (`64×8`) | **512 / 512 / 369** *(0 crashes)* | **140.1 µs** *(246.7 µs peak)* | **16.2–24.8 µs** *(48–70% tap hit)* | 119.3 µs / **40%** | **15.8 µs / 39.6 µs (55.7% PASS)** | 180% CPU, 9.0 GiB | 2.08 Mbps DL / 349 Kbps UL (45 Hz TDL-A) |
+
+### 8.3 Maximum Density Without Channel Emulation (`100 MHz`, BFP9, Uncapped `qam256`, `OAI_FD_CHANMOD=0`)
+
+With `OAI_FD_CHANMOD=0`, combining the **UE-side cached 5-instruction bitmask PRB filter** (`dci_nr_gpu.c`), **lock-free shared SHM per-slot Polar candidate cache** (`nrPolar_shm_client.cpp` + `pdcch_polar_worker.cu`), and **`K = 32` UEs per process** reduces GPU PDCCH batches by **>140×** (`1,750 → 7–13` candidates/batch, GPU `80% → 9–27%`) and scales to **1,280 simultaneous active UEs**:
+
+| Target UEs (`Groups × K`) | Active SHM / C-RNTIs | PDU-Attached (100% prefix) | Crashed Groups | GPU Util | `oai_gpu_daemon` (`avg_cands` / `gpu`) | UE-Host CPU Idle / `%sys` | UE-Host Free RAM | `nr-oru` UL Avg (Margin) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **512** (`32×16`) | 512 / 512 | **465 / 512** *(512/512 in `K=32` runs)* | 0 | 43% *(pre-cache)* | 140.4 µs | 38.0% / 13.0% | 75 GiB | 15.7 µs (56.0%) PASS |
+| **768** (`24×32`) | 768 / 768 | **693 / 768** *(g1–19: 606/608)* | 0 | 25% | 13.7 / 92.8 µs | 32.9% / 9.5% | 68 GiB | 15.67 µs (56.1%) PASS |
+| **1,024** (`32×32`) | 1,024 / 1,014 | **728 / 1,024** *(g1–19: 607/608)* | 0 | **9–24%** | 9.0 / 80.2 µs | 30.0% / 7.8% | 54 GiB | 15.88 µs (55.5%) PASS |
+| **1,280** (`40×32`) | **1,280 / 1,280** | **646 / 1,280** *(g1–18: 576/576)* | 0 | **27%** | 7.4 / 67.8 µs | 24.3% / 10.1% | 40 GiB | 15.96 µs (55.3%) PASS |
+
+- **Data-Plane Verification under Peak Load (`100 MHz`, `CHANMOD=0`):**
+  - **1,024 active UEs (728 PDU):** **29 / 32 groups** responded to ping (`0%` loss), DL UDP `iperf3` **51.3 Mbps** (`0.37%` loss; **67.8 Mbps** peak), UL UDP **7.35 Mbps** (`0%` loss).
+  - **1,280 active UEs (646 PDU):** `ueg1` & `ueg18` ping `0%` loss (`100–122 ms` RTT), DL UDP **45.7 Mbps**, UL UDP **9.03 Mbps** (`0%` loss).
+- **Identified Ceiling Above ~600–728 Simultaneous PDU Sessions:**
+  - At 1,280 active UEs, GPU (`27%`), `oai_gpu_daemon` cores `6–8` (`82–86%` idle), `nr-oru` UL (`15.96 µs`, `55.3%` margin), RAM (`40 GiB` free), OCUDU `gnb` (`189%` CPU, `84%` host idle), and Open5GS (`0.38%` CPU, `524 MiB`) all retain substantial headroom.
+  - The limiting factor is **per-core real-time UE CPU scheduling on `spark-shannon`'s 7 Cortex-A725 UE cores** (`88–92.5%` busy at 1,280 UEs; each fully-attached 32-UE `UEfdshm_grp` thread consumes `~38–40%` of a core, with `~21.6%` in 100 MHz CSI-RS measurement/SVE2 DFT). When >18–20 fully-attached groups compete on 13 heterogeneous cores, occasional 500 µs slot slips cause late UL slots and SRB1 RLC timeouts (`t-PollRetransmit = 45 ms`), capping simultaneous PDU sessions at `~600–728` even though all `1,280 / 1,280` UEs obtain C-RNTIs.
+
+---
+
+## 9. Known Gotchas & Troubleshooting
+
+- **`Illegal_UE` on Registration (OAI CN5G):** `oai-nrf` was restarted without restarting `oai-udr`, `oai-udm`, and `oai-ausf`. Always restart all 6 NFs after `oai-nrf`.
+- **OFH UL desync (`missed incoming User-Plane uplink messages`):** Caused by OS scheduling jitter starving `nr-oru` or `gnb`. Use `nice -n -10` on `nr-oru`, `oai_gpu_daemon`, and `gnb`, isolate `nr-oru` / `gnb` onto dedicated cores, and pin Docker 5GC containers to separate A725 cores so they never preempt `ru_timing`.
+- **100 MHz BFP9 O-RU UL timing:** Pin `ul_worker_cores` and `tp_cores` in `oru.conf` to a Cortex-X925 core (e.g., core `9`) rather than an A725 core; this cuts 100 MHz BFP9 UL processing time from `29.7 µs` (`16.8%` margin) to `15.8 µs` (`55.7%` margin).
+- **100 MHz uncapped 256QAM UL `SIGSEGV` in `nr_segmentation()`:** A 273-PRB 256QAM UL transport block requires up to `38–39` code blocks, exceeding OAI's default `34`. Raised `MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER`, `MAX_NUM_NR_ULSCH_SEGMENTS_PER_LAYER`, and `LDPC_SHM_MAX_C` to `40` (`LDPC_SHM_MAX_LLR = 327680`).
+- **OCUDU `sr_period_ms` vs SRB1 RLC:** Keep `sr_period_ms <= 40` (do not set `80`); `80 ms` exceeds OCUDU's default SRB1 RLC `t-PollRetransmit = 45 ms` and causes `RLC max ReTxs reached` even at low UE counts.
+- **PRACH / PUCCH PRB overlap at 100 MHz:** Ensure `prach_frequency_start` (gNB) and `prach_msg1_start` (`oru.conf`) match and sit inside the PUSCH region cleared of edge PUCCH PRBs (`18` with `f1_enable_occ: true`, `36–40` with `f1_enable_occ: false` and `nof_cell_sr_res: 64–80`).
 - **`DL: No symbols processed in this window` in `nr-oru`:** Expected and normal when `OAI_ORU_FD_SHM=1` is enabled (the DL IFFT worker thread is intentionally bypassed).
-- **`K > 16` UEs per process:** Do not exceed `K=16` without increasing `LDPC_SHM_MAX_HARQ` (currently `512 = 16 UEs × 32 HARQ IDs`).
+- **`K > 32` UEs per process:** `POLAR_CLIENT_MAX_LOCAL_UES` and `PDCCH_ASYNC_MAX_UES` are set to `32` (and `LDPC_SHM_MAX_HARQ = 512`); keep `K <= 32` (with `K <= 16` recommended when many UEs run concurrent heavy PDSCH HARQ traffic).
 - **BFP9 OFH mismatch:** Ensure `enable_dl_static_compr_hdr: false` and `enable_ul_static_compr_hdr: false` are set on OCUDU `gnb` when `comp_type = "bfp"` is enabled in `oru.conf`.
-- **Shell backgrounding pitfall:** Never combine `cd /dir && cmd &` on one line when launching daemons/UEs; put `cd` on its own line first.
+- **Shell backgrounding pitfall:** Never combine `cd /dir && cmd &` on one line when launching daemons/UEs; put `cd` on its own line first (or use `setsid ... < /dev/null > log 2>&1 &`).
