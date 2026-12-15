@@ -28,8 +28,8 @@
 #define NR_NB_SC_PER_RB 12
 #define NR_MAX_NUM_LCID 32
 #define NR_MAX_NUM_QFI 64
-#define MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER 36
-#define MAX_NUM_NR_ULSCH_SEGMENTS_PER_LAYER 34
+#define MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER 40
+#define MAX_NUM_NR_ULSCH_SEGMENTS_PER_LAYER 40
 #define NR_MAX_SLOTS_PER_FRAME 160
 #define RNTI_NAMES /* see 38.321  Table 7.1-2  RNTI usage */      \
   R(TYPE_C_RNTI_) /* Cell RNTI */                                  \

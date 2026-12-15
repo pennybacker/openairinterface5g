@@ -313,7 +313,32 @@ int32_t polar_cuda_submit_pdcch_fused_async_impl(int ue_idx)
   if (!g_state.initialized || ue_idx < 0 || ue_idx >= POLAR_CLIENT_MAX_LOCAL_UES) return -1;
   int s = g_state.ue_shm_slots[ue_idx];
   if (s < 0) return -1;
-  PolarShmUeSlot *slot = &g_state.shm_region->slots[s];
+  PolarShmRegion *reg = g_state.shm_region;
+  PolarShmUeSlot *slot = &reg->slots[s];
+  // Lock-free CHANMOD=0 shared slot-cache fast path: zero syscalls, zero daemon traffic!
+  if (slot->fused.is_freq_domain == 2 &&
+      __atomic_load_n(&reg->slot_cache_enabled, __ATOMIC_ACQUIRE) != 0U) {
+    const int n = (int)slot->fused.num_candidates;
+    if (n > 0 && n <= POLAR_GPU_MAX_CANDIDATES) {
+      bool all_hit = true;
+      for (int c = 0; c < n; ++c) {
+        const polar_fused_cand_desc_t *fc = &slot->fused.cands[c];
+        if (fc->ss_idx >= POLAR_GPU_MAX_SS || fc->occ >= 4) {
+          all_hit = false;
+          break;
+        }
+        PolarShmCandSig sig = polar_shm_compute_cand_sig(&slot->fused, fc);
+        if (!polar_shm_cache_lookup(reg, &sig, &slot->fused.out_payload[c], &slot->fused.out_crc_xor[c])) {
+          all_hit = false;
+          break;
+        }
+      }
+      if (all_hit) {
+        __atomic_store_n(&slot->state, POLAR_SLOT_DONE, __ATOMIC_RELEASE);
+        return 0;
+      }
+    }
+  }
   g_state.ue_wait_seq[ue_idx] = __atomic_load_n(&slot->done_futex, __ATOMIC_ACQUIRE);
   __atomic_store_n(&slot->state, POLAR_SLOT_SUBMITTED_FUSED, __ATOMIC_SEQ_CST);
   return 0;
@@ -323,11 +348,22 @@ int32_t polar_cuda_kick_and_wait_pdcch_group_impl(const int *ue_idxs, int count)
 {
   if (!g_state.initialized || count <= 0) return 0;
   PolarShmRegion *reg = g_state.shm_region;
-  if (__atomic_load_n(&reg->daemon_sleeping, __ATOMIC_SEQ_CST) != 0U) {
+  bool any_pending = false;
+  for (int i = 0; i < count; ++i) {
+    int u = ue_idxs[i];
+    if (u < 0 || u >= POLAR_CLIENT_MAX_LOCAL_UES) continue;
+    int s = g_state.ue_shm_slots[u];
+    if (s < 0) continue;
+    if (__atomic_load_n(&reg->slots[s].state, __ATOMIC_ACQUIRE) != POLAR_SLOT_DONE) {
+      any_pending = true;
+      break;
+    }
+  }
+  if (any_pending && __atomic_load_n(&reg->daemon_sleeping, __ATOMIC_SEQ_CST) != 0U) {
     __atomic_fetch_add(&reg->doorbell, 1U, __ATOMIC_ACQ_REL);
     polar_futex_wake_one(&reg->doorbell);
   }
-  // Wait for all submitted UEs (usually all finish in the same GPU mega-batch -> 1 futex wait total!)
+  // Wait for all submitted UEs (cache-hit UEs are already POLAR_SLOT_DONE -> 0 futex syscalls!)
   for (int i = count - 1; i >= 0; --i) {
     int u = ue_idxs[i];
     if (u < 0 || u >= POLAR_CLIENT_MAX_LOCAL_UES) continue;

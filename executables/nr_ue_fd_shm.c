@@ -87,6 +87,46 @@ static bool fd_shm_get_slot(nr_ue_fd_ifdevice_t *dev, uint16_t *ue_slot, uint64_
   return true;
 }
 
+static uint16_t fd_shm_get_dl_sym_mask(nr_ue_fd_ifdevice_t *dev)
+{
+  fd_shm_ue_t *f = (fd_shm_ue_t *)dev->priv;
+  if (!f || !f->shm || f->ue_slot < 0)
+    return 0x3FFFU;
+  oai_fd_shm_header_t *shm = f->shm;
+  const uint64_t abs_slot = f->cur_abs_slot;
+  if (__atomic_load_n(&shm->chanmod_enabled, __ATOMIC_ACQUIRE)
+      && __atomic_load_n(&shm->chanmod_daemon_ready, __ATOMIC_ACQUIRE)) {
+    const oai_fd_ue_meta_t *us = oai_fd_ue_meta(shm, shm, (uint32_t)f->ue_slot);
+    const uint32_t u_idx = (uint32_t)(abs_slot % shm->ue_dl_slots);
+    if (us->dl_abs_slot[u_idx] == abs_slot) {
+      return __atomic_load_n(&us->dl_sym_mask[u_idx], __ATOMIC_ACQUIRE);
+    }
+    return 0U;
+  }
+  const uint32_t r_idx = (uint32_t)(abs_slot % shm->dl_ring_slots);
+  const uint64_t *slot_abs = oai_fd_dl_slot_abs(shm, shm);
+  if (slot_abs[r_idx] == abs_slot) {
+    return __atomic_load_n(&oai_fd_dl_sym_mask(shm, shm)[r_idx], __ATOMIC_ACQUIRE);
+  }
+  return 0U;
+}
+
+static const uint64_t *fd_shm_get_dl_rb_mask(nr_ue_fd_ifdevice_t *dev, int symbol)
+{
+  fd_shm_ue_t *f = (fd_shm_ue_t *)dev->priv;
+  oai_fd_shm_header_t *shm = f->shm;
+  if (!shm || symbol < 0 || symbol >= OAI_FD_SHM_SYMS_PER_SLOT)
+    return NULL;
+  if (__atomic_load_n(&shm->chanmod_enabled, __ATOMIC_ACQUIRE) != 0U)
+    return NULL;
+  const uint64_t abs_slot = f->cur_abs_slot;
+  const uint32_t r_idx = (uint32_t)(abs_slot % shm->dl_ring_slots);
+  const uint64_t *slot_abs = oai_fd_dl_slot_abs(shm, shm);
+  if (slot_abs[r_idx] != abs_slot)
+    return NULL;
+  return oai_fd_dl_rb_mask(shm, shm, r_idx, (uint32_t)symbol);
+}
+
 static bool fd_shm_read_symbol(nr_ue_fd_ifdevice_t *dev, int frame, int slot, int symbol, c16_t *const *dst)
 {
   fd_shm_ue_t *f = (fd_shm_ue_t *)dev->priv;
@@ -114,16 +154,26 @@ static bool fd_shm_read_symbol(nr_ue_fd_ifdevice_t *dev, int frame, int slot, in
   }
 
   const uint32_t fft_sz = fp->ofdm_symbol_size;
-  const uint32_t n_sc = shm->n_sc_dl;
-  if (!src) {
-    memset(dst[0], 0, fft_sz * sizeof(c16_t));
+  const uint32_t n_rb = shm->n_rb_dl;
+  const uint32_t r_idx = (uint32_t)(abs_slot % shm->dl_ring_slots);
+  const uint64_t *slot_abs = oai_fd_dl_slot_abs(shm, shm);
+  memset(dst[0], 0, fft_sz * sizeof(c16_t));
+  if (!src || slot_abs[r_idx] != abs_slot) {
     return true;
   }
 
-  // nr_slot_fep / nr_symbol_fep outputs PRB-contiguous [0..n_sc-1] directly!
-  memcpy(dst[0], src, n_sc * sizeof(c16_t));
-  if (fft_sz > n_sc) {
-    memset(dst[0] + n_sc, 0, (fft_sz - n_sc) * sizeof(c16_t));
+  // Copy only active PRBs (per-PRB non-zero bitmask avoids stale data and cuts SHM read bandwidth)
+  const uint64_t *rb_mask = oai_fd_dl_rb_mask(shm, shm, r_idx, (uint32_t)symbol);
+  for (uint32_t w = 0; w < OAI_FD_SHM_RB_WORDS; ++w) {
+    uint64_t bits = rb_mask[w];
+    while (bits) {
+      uint32_t b = (uint32_t)__builtin_ctzll(bits);
+      bits &= bits - 1ULL;
+      uint32_t rb = (w << 6) + b;
+      if (rb < n_rb) {
+        memcpy(dst[0] + (size_t)rb * 12U, src + (size_t)rb * 12U, 12U * sizeof(c16_t));
+      }
+    }
   }
   return true;
 }
@@ -145,7 +195,7 @@ static void fd_shm_write_slot(nr_ue_fd_ifdevice_t *dev,
 
   const NR_DL_FRAME_PARMS *fp = &f->UE->frame_parms;
   const uint32_t fft_sz = fp->ofdm_symbol_size;
-  const uint32_t n_sc = shm->n_sc_ul;
+  const uint32_t n_rb = shm->n_rb_ul;
 
   const uint64_t fs_key = (uint64_t)frame * (uint64_t)fp->slots_per_frame + (uint64_t)slot;
   const uint32_t ul_idx = (uint32_t)(fs_key % shm->ul_ring_slots);
@@ -155,11 +205,29 @@ static void fd_shm_write_slot(nr_ue_fd_ifdevice_t *dev,
   for (int sym = 0; sym < fp->symbols_per_slot; sym++) {
     if (!was_symbol_used[sym])
       continue;
-    const c16_t *src = &txdataF[0][sym * fft_sz];
+    const uint8_t *src_bytes = (const uint8_t *)&txdataF[0][sym * fft_sz];
     oai_fd_c16_t *dst = oai_fd_ue_ul_grid(shm, shm, (uint32_t)f->ue_slot, ul_idx, (uint32_t)sym);
-    // txdataF is already PRB-contiguous (FFT-shifted) at [0..n_sc-1]
-    memcpy(dst, src, n_sc * sizeof(c16_t));
-    mask |= (uint16_t)(1U << sym);
+    uint64_t rb_bits[OAI_FD_SHM_RB_WORDS] = {0};
+    uint32_t active_rbs = 0;
+    for (uint32_t rb = 0; rb < n_rb; ++rb) {
+      const uint8_t *p = src_bytes + (size_t)rb * 48U;
+      uint64_t w0, w1, w2, w3, w4, w5;
+      memcpy(&w0, p, 8);
+      memcpy(&w1, p + 8, 8);
+      memcpy(&w2, p + 16, 8);
+      memcpy(&w3, p + 24, 8);
+      memcpy(&w4, p + 32, 8);
+      memcpy(&w5, p + 40, 8);
+      if ((w0 | w1 | w2 | w3 | w4 | w5) != 0ULL) {
+        rb_bits[rb >> 6] |= (1ULL << (rb & 63U));
+        memcpy(dst + (size_t)rb * 12U, p, 48U);
+        active_rbs++;
+      }
+    }
+    if (active_rbs > 0U) {
+      memcpy(us->ul_rb_mask[ul_idx][sym], rb_bits, sizeof(rb_bits));
+      mask |= (uint16_t)(1U << sym);
+    }
   }
   if (mask) {
     us->ul_abs_slot[ul_idx] = fs_key;
@@ -543,7 +611,14 @@ void init_NR_UE_fd_shm(PHY_VARS_NR_UE **UE_list, int num_ues)
   const char *ds_env = getenv("OAI_FD_DS_NS");
   const char *dop_env = getenv("OAI_FD_DOPPLER_HZ");
   const char *mix_env = getenv("OAI_FD_CHAN_MIX");
+  const char *ul_mix_env = getenv("OAI_FD_UL_CHAN_MIX");
+  const char *ul_cm_env = getenv("OAI_FD_UL_CHAN_MODEL");
+  const char *ul_snr_env = getenv("OAI_FD_UL_SNR_DB");
+  const char *ul_pl_env = getenv("OAI_FD_UL_PATHLOSS_DB");
+  const char *ul_ta_env = getenv("OAI_FD_UL_TA_NS");
+  const char *ul_cfo_env = getenv("OAI_FD_UL_CFO_HZ");
   const bool chan_mix = (mix_env && mix_env[0] == '1');
+  const bool ul_chan_mix = chan_mix && (!ul_mix_env || ul_mix_env[0] != '0');
   const int num_dl_actors = get_nrUE_params()->num_dl_actors;
   const int num_ul_actors = get_nrUE_params()->num_ul_actors;
 
@@ -569,6 +644,12 @@ void init_NR_UE_fd_shm(PHY_VARS_NR_UE **UE_list, int num_ues)
           um->chan.pathloss_db = (float)((i % 3) * 2);
           um->chan.delay_spread_ns = (float)(30 + (i % 4) * 50);
           um->chan.doppler_hz = (float)(5 + (i % 5) * 10);
+          if (ul_chan_mix) {
+            // TDD reciprocity: match DL multipath model, pathloss, and SNR on UL
+            um->chan.ul_chan_model = um->chan.chan_model;
+            um->chan.ul_snr_db = um->chan.snr_db;
+            um->chan.ul_pathloss_db = um->chan.pathloss_db;
+          }
         } else {
           um->chan.chan_model = cm_env ? (uint32_t)atoi(cm_env) : OAI_FD_CHAN_NONE;
           um->chan.snr_db = snr_env ? (float)atof(snr_env) : 30.0f;
@@ -576,6 +657,11 @@ void init_NR_UE_fd_shm(PHY_VARS_NR_UE **UE_list, int num_ues)
           um->chan.delay_spread_ns = ds_env ? (float)atof(ds_env) : 30.0f;
           um->chan.doppler_hz = dop_env ? (float)atof(dop_env) : 5.0f;
         }
+        if (ul_cm_env) um->chan.ul_chan_model = (uint32_t)atoi(ul_cm_env);
+        if (ul_snr_env) um->chan.ul_snr_db = (float)atof(ul_snr_env);
+        if (ul_pl_env) um->chan.ul_pathloss_db = (float)atof(ul_pl_env);
+        if (ul_ta_env) um->chan.ul_timing_offset_ns = (float)atof(ul_ta_env);
+        if (ul_cfo_env) um->chan.ul_cfo_hz = (float)atof(ul_cfo_env);
         um->chan.rng_seed = 0x9E3779B9U ^ (i + 1U) * 2654435761U;
         slot = (int)i;
         break;
@@ -596,6 +682,8 @@ void init_NR_UE_fd_shm(PHY_VARS_NR_UE **UE_list, int num_ues)
         .write_slot = fd_shm_write_slot,
         .write_prach = fd_shm_write_prach,
         .get_fd_shm_slot = fd_shm_get_slot,
+        .get_fd_shm_dl_sym_mask = fd_shm_get_dl_sym_mask,
+        .get_fd_shm_dl_rb_mask = fd_shm_get_dl_rb_mask,
         .priv = f,
     };
     UE->fd_ifdevice = &f->dev;

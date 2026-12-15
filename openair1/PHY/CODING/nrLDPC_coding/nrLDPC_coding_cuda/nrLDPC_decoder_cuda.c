@@ -665,7 +665,7 @@ _Static_assert(LDPC_CUDA_MAX_CTX <= 8, "a context uses one of the 8 decoderStrea
 // the CRC kernel's 8-byte loads of the posterior LLRs (code block r at r * NR_LDPC_MAX_NUM_LLR) must be aligned
 _Static_assert(NR_LDPC_MAX_NUM_LLR % 8 == 0, "unaligned code blocks in llrRes");
 // ldpc_cuda_et_state_t is shared with the .cu files, which use the fallback value of nrLDPC_CUDA_shared_param.h
-_Static_assert(MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER == 36, "nrLDPC_CUDA_shared_param.h fallback out of date");
+_Static_assert(MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER == 40, "nrLDPC_CUDA_shared_param.h fallback out of date");
 
 static ldpc_cuda_ctx_t ldpc_ctx[LDPC_CUDA_MAX_CTX];
 static int ldpc_n_ctx = 0;

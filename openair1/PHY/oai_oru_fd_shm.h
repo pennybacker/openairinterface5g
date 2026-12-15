@@ -28,12 +28,13 @@ extern "C" {
 #define OAI_FD_SHM_MAGIC         0x4F414946U /* "OAIF" */
 #define OAI_FD_SHM_VERSION       3U
 
-#define OAI_FD_SHM_DEFAULT_MAX_UES 384U
-#define OAI_FD_SHM_MAX_UES         384U /* Upper bound for stack/static scratch arrays */
+#define OAI_FD_SHM_DEFAULT_MAX_UES 1280U
+#define OAI_FD_SHM_MAX_UES         1280U /* Upper bound for stack/static scratch arrays */
 #define OAI_FD_SHM_DL_RING_SLOTS   64U  /* 32 ms at 30 kHz SCS */
 #define OAI_FD_SHM_UE_DL_SLOTS     8U   /* 4 ms per-UE faded DL ring */
 #define OAI_FD_SHM_UL_RING_SLOTS   8U   /* 4 ms per-UE UL ring */
 #define OAI_FD_SHM_SYMS_PER_SLOT   14U
+#define OAI_FD_SHM_RB_WORDS        5U   /* 320 bits >= 275 PRBs */
 #define OAI_FD_SHM_PRACH_LEN       139U /* Short PRACH format B4 */
 
 #define OAI_FD_UE_FREE           0U
@@ -111,6 +112,7 @@ typedef struct {
   uint16_t dl_sym_mask[OAI_FD_SHM_UE_DL_SLOTS];
   uint64_t ul_abs_slot[OAI_FD_SHM_UL_RING_SLOTS];
   uint16_t ul_sym_mask[OAI_FD_SHM_UL_RING_SLOTS];
+  uint64_t ul_rb_mask[OAI_FD_SHM_UL_RING_SLOTS][OAI_FD_SHM_SYMS_PER_SLOT][OAI_FD_SHM_RB_WORDS];
 
   uint64_t prach_abs_slot;
   uint32_t prach_len;
@@ -147,6 +149,7 @@ typedef struct {
   /* Dynamic byte offsets from start of SHM region */
   uint64_t off_dl_slot_abs;       /* uint64_t[dl_ring_slots] */
   uint64_t off_dl_sym_mask;       /* uint16_t[dl_ring_slots] */
+  uint64_t off_dl_rb_mask;        /* uint64_t[dl_ring_slots][14][OAI_FD_SHM_RB_WORDS] */
   uint64_t off_dl_grid;           /* oai_fd_c16_t[dl_ring_slots][14][sc_stride] */
   uint64_t off_ul_comb_abs;       /* uint64_t[ul_ring_slots] */
   uint64_t off_ul_comb_grid;      /* oai_fd_c16_t[ul_ring_slots][14][sc_stride] */
@@ -195,6 +198,8 @@ static inline uint64_t oai_fd_shm_compute_layout(oai_fd_shm_header_t *hdr, uint3
   off = oai_shm_align_up(off + (uint64_t)hdr->dl_ring_slots * sizeof(uint64_t), 64ULL);
   hdr->off_dl_sym_mask = off;
   off = oai_shm_align_up(off + (uint64_t)hdr->dl_ring_slots * sizeof(uint16_t), 64ULL);
+  hdr->off_dl_rb_mask = off;
+  off = oai_shm_align_up(off + (uint64_t)hdr->dl_ring_slots * OAI_FD_SHM_SYMS_PER_SLOT * OAI_FD_SHM_RB_WORDS * sizeof(uint64_t), 64ULL);
   hdr->off_dl_grid = off;
   off = oai_shm_align_up(off + (uint64_t)hdr->dl_ring_slots * OAI_FD_SHM_SYMS_PER_SLOT * stride * sizeof(oai_fd_c16_t), 64ULL);
   hdr->off_ul_comb_abs = off;
@@ -219,6 +224,11 @@ OAI_FD_HD static inline uint64_t *oai_fd_dl_slot_abs(void *base, const oai_fd_sh
 OAI_FD_HD static inline uint16_t *oai_fd_dl_sym_mask(void *base, const oai_fd_shm_header_t *h)
 {
   return (uint16_t *)((uint8_t *)base + h->off_dl_sym_mask);
+}
+OAI_FD_HD static inline uint64_t *oai_fd_dl_rb_mask(void *base, const oai_fd_shm_header_t *h, uint32_t r_idx, uint32_t sym)
+{
+  return (uint64_t *)((uint8_t *)base + h->off_dl_rb_mask)
+         + ((size_t)r_idx * OAI_FD_SHM_SYMS_PER_SLOT + sym) * OAI_FD_SHM_RB_WORDS;
 }
 OAI_FD_HD static inline oai_fd_c16_t *oai_fd_dl_grid(void *base, const oai_fd_shm_header_t *h, uint32_t r_idx, uint32_t sym)
 {

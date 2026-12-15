@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 extern "C" {
 void launch_deinterleave_i16(int Qm, int E1, int E2, int C, int r_firstE2, int16_t *e, const int16_t *f, gpuStream_t *s, int8_t sidx);
@@ -65,9 +66,9 @@ void nrLDPC_decoder_cuda_NormalExecute(ldpc_cuda_bridge_t *buffer,
                                        gpuEvent_t *doneEvent);
 }
 
-#define DAEMON_MAX_BATCH 4096
-#define DAEMON_MAX_FFT_TASKS 512
-#define DAEMON_MAX_CHEST_TASKS 1024
+#define DAEMON_MAX_BATCH 16384
+#define DAEMON_MAX_FFT_TASKS 2048
+#define DAEMON_MAX_CHEST_TASKS 4096
 #define DAEMON_MAX_LLR_ELEMS (DAEMON_MAX_CHEST_TASKS * 2500)
 
 #if defined(GPU_USE_HIP)
@@ -154,6 +155,7 @@ struct DaemonChestTask {
   uint32_t freq_offset;      // offset in c16_t into d_rx_freq (used when fd_sym_ptr == nullptr)
   uint32_t llr_out_offset;   // offset in c16_t into d_pdcch_llr
   const int16_t *fd_sym_ptr; // zero-copy GPU pointer directly into /oai_oru_fd (or nullptr)
+  const uint64_t *fd_rb_mask; // zero-copy GPU pointer to OAI_FD_SHM_RB_WORDS bitmask (or nullptr)
   uint16_t n_rb;
   uint16_t rb_offset;
   uint16_t dmrs_ref;
@@ -325,7 +327,10 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
   if (bidx >= num_tasks) return;
 
   const DaemonChestTask task = tasks[bidx];
-  const int16_t *__restrict__ rxF = task.fd_sym_ptr ? task.fd_sym_ptr : (rx_freq + (size_t)task.freq_offset * 2U);
+  const bool is_empty_sym = (task.fd_sym_ptr == reinterpret_cast<const int16_t *>(1));
+  const int16_t *__restrict__ rxF = (task.fd_sym_ptr && !is_empty_sym)
+                                        ? task.fd_sym_ptr
+                                        : (rx_freq + (size_t)task.freq_offset * 2U);
   const uint32_t *__restrict__ gseq = gold_seqs + (size_t)task.dmrs_gold_idx * POLAR_GPU_GOLD_WORDS;
 
   __shared__ int16_t s_ch_r[276];
@@ -337,33 +342,44 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
   __shared__ uint64_t s_rx_pwr[256];
 
   // 1. Estimate channel per RB across 0 .. n_rb - 1 (exact CH_INTERP==0 + filt16a_1)
-  const int coreset_sc0 = (task.bwp_start + task.rb_offset) * 12;
-  const int pil_base = (task.dmrs_ref + task.rb_offset) * 3;
-  const int16_t mod_r[4] = {23170, 23170, -23170, -23170};
-  const int16_t mod_i[4] = {-23170, 23170, -23170, 23170};
-  const int swap2[4] = {0, 2, 1, 3};
+  if (!is_empty_sym) {
+    const int coreset_sc0 = (task.bwp_start + task.rb_offset) * 12;
+    const int pil_base = (task.dmrs_ref + task.rb_offset) * 3;
+    const int16_t mod_r[4] = {23170, 23170, -23170, -23170};
+    const int16_t mod_i[4] = {-23170, 23170, -23170, 23170};
+    const int swap2[4] = {0, 2, 1, 3};
 
-  for (int rb = tid; rb < (int)task.n_rb; rb += blockDim.x) {
-    int32_t sum_r = 0, sum_i = 0;
-    uint64_t rb_rx_pwr = 0;
-    int k0 = coreset_sc0 + rb * 12 + 1;
-    for (int p = 0; p < 3; ++p) {
-      int gidx = pil_base + rb * 3 + p;
-      uint32_t word = gseq[gidx >> 4];
-      uint32_t bits2 = (word >> ((gidx & 15) * 2)) & 3U;
-      int midx = swap2[bits2];
-      int32_t pr = (int32_t)mod_r[midx];
-      int32_t pi = (int32_t)mod_i[midx];
-      int32_t xr = (int32_t)rxF[(k0 + p * 4) * 2];
-      int32_t xi = (int32_t)rxF[(k0 + p * 4) * 2 + 1];
-      rb_rx_pwr += (uint64_t)(xr * xr + xi * xi);
-      sum_r += (pr * xr - pi * xi) >> 15;
-      sum_i += (pr * xi + pi * xr) >> 15;
+    for (int rb = tid; rb < (int)task.n_rb; rb += blockDim.x) {
+      if (task.fd_rb_mask) {
+        uint32_t abs_rb = (uint32_t)(task.bwp_start + task.rb_offset + rb);
+        if ((task.fd_rb_mask[abs_rb >> 6] & (1ULL << (abs_rb & 63U))) == 0ULL) {
+          s_ch_r[rb] = 0;
+          s_ch_i[rb] = 0;
+          s_rb_rx_pwr[rb] = 0;
+          continue;
+        }
+      }
+      int32_t sum_r = 0, sum_i = 0;
+      uint64_t rb_rx_pwr = 0;
+      int k0 = coreset_sc0 + rb * 12 + 1;
+      for (int p = 0; p < 3; ++p) {
+        int gidx = pil_base + rb * 3 + p;
+        uint32_t word = gseq[gidx >> 4];
+        uint32_t bits2 = (word >> ((gidx & 15) * 2)) & 3U;
+        int midx = swap2[bits2];
+        int32_t pr = (int32_t)mod_r[midx];
+        int32_t pi = (int32_t)mod_i[midx];
+        int32_t xr = (int32_t)rxF[(k0 + p * 4) * 2];
+        int32_t xi = (int32_t)rxF[(k0 + p * 4) * 2 + 1];
+        rb_rx_pwr += (uint64_t)(xr * xr + xi * xi);
+        sum_r += (pr * xr - pi * xi) >> 15;
+        sum_i += (pr * xi + pi * xr) >> 15;
+      }
+      // avg 3 pilots then multiply by filt16a_1 (16384 in Q15 => >> 1)
+      s_ch_r[rb] = (int16_t)((sum_r / 3) >> 1);
+      s_ch_i[rb] = (int16_t)((sum_i / 3) >> 1);
+      s_rb_rx_pwr[rb] = rb_rx_pwr;
     }
-    // avg 3 pilots then multiply by filt16a_1 (16384 in Q15 => >> 1)
-    s_ch_r[rb] = (int16_t)((sum_r / 3) >> 1);
-    s_ch_i[rb] = (int16_t)((sum_i / 3) >> 1);
-    s_rb_rx_pwr[rb] = rb_rx_pwr;
   }
 
   // Build active RB list matching nr_pdcch_extract_rbs_single
@@ -380,6 +396,16 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
     s_num_active = cnt;
   }
   __syncthreads();
+
+  if (is_empty_sym) {
+    int16_t *__restrict__ out = pdcch_llr + (size_t)task.llr_out_offset * 2U;
+    const int total_re = s_num_active * 9;
+    for (int i = tid; i < total_re; i += blockDim.x) {
+      out[i * 2] = 0;
+      out[i * 2 + 1] = 0;
+    }
+    return;
+  }
 
   // 2. Compute channel power average (nr_channel_level) -> log2_maxh
   const int num_active = s_num_active;
@@ -424,6 +450,14 @@ __global__ void pdcch_chest_llr_kernel(const int16_t *__restrict__ rx_freq,
     int idx = i / 9;
     int re_pos = valid_re[i - idx * 9];
     int c_rb = (int)s_active_rbs[idx];
+    if (task.fd_rb_mask) {
+      uint32_t abs_rb = (uint32_t)(c_rb + task.bwp_start);
+      if ((task.fd_rb_mask[abs_rb >> 6] & (1ULL << (abs_rb & 63U))) == 0ULL) {
+        out[i * 2] = 0;
+        out[i * 2 + 1] = 0;
+        continue;
+      }
+    }
     int sc = (c_rb + task.bwp_start) * 12 + re_pos;
     int32_t xr = (int32_t)rxF[sc * 2];
     int32_t xi = (int32_t)rxF[sc * 2 + 1];
@@ -857,15 +891,40 @@ int main(int argc, char **argv)
   uint64_t total_cands = 0;
   uint64_t total_ue_reqs = 0;
   uint64_t total_fused_reqs = 0;
+  uint64_t total_skipped_empty = 0;
+  uint64_t total_prb_skip_cands = 0;
+  uint64_t total_cache_hit_cands = 0;
+  uint64_t total_dedup_hit_cands = 0;
+  uint64_t total_cpu_fast_ues = 0;
   uint64_t sum_in_ns = 0, sum_gpu_ns = 0;
   auto last_stat = std::chrono::steady_clock::now();
+
+  struct ChestKey {
+    uint64_t fd_abs_slot;
+    const int16_t *fd_sym_ptr[POLAR_GPU_MAX_PDCCH_SYMBS];
+    int16_t dmrs_gold_idx[POLAR_GPU_MAX_PDCCH_SYMBS];
+    uint16_t n_rb, rb_offset, dmrs_ref, bwp_start, llr_size_symbol;
+    uint8_t dur;
+    uint8_t freq_dom[6];
+  };
+
+  struct BatchCacheMeta {
+    int gpu_idx;
+    PolarShmCandSig sig;
+  };
+  static constexpr int MAX_BATCH_CACHE_KEYS = 2048;
+  std::vector<BatchCacheMeta> batch_cache_meta[NBUF];
+  for (int b = 0; b < NBUF; ++b) batch_cache_meta[b].reserve(256);
 
   struct BatchSlice {
     int slot;
     int offset;
     int count;
+    bool deduped;
+    int16_t cand_src[POLAR_GPU_MAX_CANDIDATES];
   };
-  BatchSlice slices[NBUF][POLAR_SHM_MAX_UES];
+  std::vector<BatchSlice> slices[NBUF];
+  for (int b = 0; b < NBUF; ++b) slices[b].resize(POLAR_SHM_MAX_UES);
   int num_slices[NBUF] = {};
   int batch_total[NBUF] = {};
   // buf_state: 0 = FREE, 1 = GPU_INFLIGHT, 2 = WAKING (owned by waker thread)
@@ -883,12 +942,27 @@ int main(int argc, char **argv)
           did = true;
           auto t2 = std::chrono::steady_clock::now();
           for (int s = 0; s < num_slices[b]; ++s) {
-            auto &slot = region->slots[slices[b][s].slot];
-            int off = slices[b][s].offset;
-            int cnt = slices[b][s].count;
-            for (int c = 0; c < cnt; ++c) {
-              slot.fused.out_payload[c] = h_out[b][off + c].payload;
-              slot.fused.out_crc_xor[c] = h_out[b][off + c].crc_xor;
+            const auto &sl = slices[b][s];
+            auto &slot = region->slots[sl.slot];
+            int cnt = sl.count;
+            if (!sl.deduped) {
+              int off = sl.offset;
+              for (int c = 0; c < cnt; ++c) {
+                slot.fused.out_payload[c] = h_out[b][off + c].payload;
+                slot.fused.out_crc_xor[c] = h_out[b][off + c].crc_xor;
+              }
+            } else {
+              for (int c = 0; c < cnt; ++c) {
+                int16_t src = sl.cand_src[c];
+                if (src >= 0) {
+                  slot.fused.out_payload[c] = h_out[b][src].payload;
+                  slot.fused.out_crc_xor[c] = h_out[b][src].crc_xor;
+                } else if (src == -1) {
+                  slot.fused.out_payload[c] = 0ULL;
+                  slot.fused.out_crc_xor[c] = 0xFFFFFFFFU;
+                }
+                // src == -2: already written from CPU SlotCandCache before launch
+              }
             }
             __atomic_store_n(&slot.state, POLAR_SLOT_DONE, __ATOMIC_RELEASE);
             __atomic_fetch_add(&slot.done_futex, 1U, __ATOMIC_ACQ_REL);
@@ -922,6 +996,10 @@ int main(int argc, char **argv)
   auto handoff_buf = [&](int b) {
     auto t2 = std::chrono::steady_clock::now();
     sum_gpu_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - launch_ts[b]).count();
+    for (const auto &cm : batch_cache_meta[b]) {
+      polar_shm_cache_insert(region, &cm.sig, h_out[b][cm.gpu_idx].payload, h_out[b][cm.gpu_idx].crc_xor);
+    }
+    batch_cache_meta[b].clear();
     total_batches++;
     total_cands += (uint64_t)batch_total[b];
     total_ue_reqs += (uint64_t)num_slices[b];
@@ -931,6 +1009,15 @@ int main(int argc, char **argv)
       polar_futex_wake_one(&waker_doorbell);
     }
   };
+
+  struct BatchCandDedupEntry {
+    uint32_t gen;
+    int gpu_idx;
+    PolarShmCandSig sig;
+  };
+  static constexpr int BATCH_DEDUP_SIZE = 1024;
+  std::vector<BatchCandDedupEntry> batch_dedup(BATCH_DEDUP_SIZE);
+  uint32_t batch_dedup_gen = 1U;
 
   while (!g_stop) {
     // 1. Sync any newly registered Polar parameter sets & cell FEP config into GPU VRAM
@@ -986,6 +1073,24 @@ int main(int argc, char **argv)
       uint32_t time_pos = 0;
       uint32_t freq_pos = 0;
       uint32_t pdcch_llr_pos = 0;
+      batch_cache_meta[free_b].clear();
+      batch_dedup_gen++;
+      if (batch_dedup_gen == 0U) {
+        for (auto &e : batch_dedup) e.gen = 0U;
+        batch_dedup_gen = 1U;
+      }
+      struct ChestDedup {
+        ChestKey key;
+        const uint64_t *fd_rb_mask_dev[POLAR_GPU_MAX_PDCCH_SYMBS];
+        uint32_t freq_offset[POLAR_GPU_MAX_PDCCH_SYMBS];
+        uint64_t reg_nonzero_bits[POLAR_GPU_MAX_PDCCH_SYMBS][5];
+        uint16_t num_active_rbs;
+        bool any_rb_nonzero;
+        bool emitted;
+        uint32_t llr_base;
+      };
+      ChestDedup chest_dedup[64];
+      int num_dedup = 0;
 
       for (int u = 0; u < POLAR_SHM_MAX_UES; ++u) {
         uint32_t st = __atomic_load_n(&region->slots[u].state, __ATOMIC_ACQUIRE);
@@ -1013,21 +1118,57 @@ int main(int argc, char **argv)
 
           uint32_t sym_freq_off[POLAR_GPU_MAX_PDCCH_SYMBS] = {0};
           const int16_t *sym_fd_ptr[POLAR_GPU_MAX_PDCCH_SYMBS] = {nullptr};
+          const uint64_t *sym_fd_rb_mask[POLAR_GPU_MAX_PDCCH_SYMBS] = {nullptr};
+          const uint64_t *sym_fd_rb_mask_host[POLAR_GPU_MAX_PDCCH_SYMBS] = {nullptr};
+          bool can_dedup_chest = false;
           oai_fd_shm_header_t *fd_host = __atomic_load_n(&g_fd_shm_host, __ATOMIC_ACQUIRE);
           oai_fd_shm_header_t *fd_dev = __atomic_load_n(&g_fd_shm_dev, __ATOMIC_ACQUIRE);
           if (req.is_freq_domain == 2 && fd_host && fd_dev && req.fd_ue_slot < fd_host->max_ues) {
             const uint64_t f_abs = req.fd_abs_slot;
             const bool use_faded = (__atomic_load_n(&fd_host->chanmod_enabled, __ATOMIC_ACQUIRE) != 0U);
+            can_dedup_chest = !use_faded;
+            __atomic_store_n(&region->slot_cache_enabled, use_faded ? 0U : 1U, __ATOMIC_RELEASE);
             const uint32_t u_idx = (uint32_t)(f_abs % fd_host->ue_dl_slots);
             const uint32_t r_idx = (uint32_t)(f_abs % fd_host->dl_ring_slots);
+            const uint64_t *slot_abs = oai_fd_dl_slot_abs(fd_host, fd_host);
+            const bool ring_valid = (slot_abs[r_idx] == f_abs);
+            uint16_t dl_mask = 0U;
+            if (ring_valid) {
+              if (use_faded) {
+                const oai_fd_ue_meta_t *um = oai_fd_ue_meta(fd_host, fd_host, req.fd_ue_slot);
+                if (um->dl_abs_slot[u_idx] == f_abs) {
+                  dl_mask = __atomic_load_n(&um->dl_sym_mask[u_idx], __ATOMIC_ACQUIRE);
+                }
+              } else {
+                dl_mask = __atomic_load_n(&oai_fd_dl_sym_mask(fd_host, fd_host)[r_idx], __ATOMIC_ACQUIRE);
+              }
+            }
+            bool any_pdcch_sym = false;
             for (int s = 0; s < nsym; ++s) {
               const uint32_t sym = (uint32_t)req.start_symb + (uint32_t)s;
-              if (sym < OAI_FD_SHM_SYMS_PER_SLOT) {
+              if (sym < OAI_FD_SHM_SYMS_PER_SLOT && (dl_mask & (1U << sym)) != 0U) {
                 const oai_fd_c16_t *p = use_faded
                                             ? oai_fd_ue_dl_grid(fd_dev, fd_host, req.fd_ue_slot, u_idx, sym)
                                             : oai_fd_dl_grid(fd_dev, fd_host, r_idx, sym);
                 sym_fd_ptr[s] = reinterpret_cast<const int16_t *>(p);
+                sym_fd_rb_mask[s] = oai_fd_dl_rb_mask(fd_dev, fd_host, r_idx, sym);
+                sym_fd_rb_mask_host[s] = oai_fd_dl_rb_mask(fd_host, fd_host, r_idx, sym);
+                any_pdcch_sym = true;
+              } else {
+                sym_fd_ptr[s] = reinterpret_cast<const int16_t *>(1);
               }
+            }
+            if (!any_pdcch_sym) {
+              auto &slot = region->slots[u];
+              for (int c = 0; c < n; ++c) {
+                slot.fused.out_payload[c] = 0ULL;
+                slot.fused.out_crc_xor[c] = 0xFFFFFFFFU;
+              }
+              __atomic_store_n(&slot.state, POLAR_SLOT_DONE, __ATOMIC_RELEASE);
+              __atomic_fetch_add(&slot.done_futex, 1U, __ATOMIC_ACQ_REL);
+              polar_futex_wake_one(&slot.done_futex);
+              total_skipped_empty++;
+              continue;
             }
           } else {
             for (int s = 0; s < nsym; ++s) {
@@ -1045,12 +1186,246 @@ int main(int argc, char **argv)
             }
           }
 
+          if (can_dedup_chest) {
+            // CHANMOD=0 fast path: multi-symbol CHEST dedup + per-candidate PRB activity filter
+            // + cross-batch per-slot cache + within-batch candidate dedup.
+            int ss_occ_cd_idx[POLAR_GPU_MAX_SS][4];
+            for (int ss_i = 0; ss_i < (int)req.num_ss && ss_i < POLAR_GPU_MAX_SS; ++ss_i) {
+              const auto &sd = req.ss[ss_i];
+              for (int occ = 0; occ < (int)sd.num_mon_occ && occ < 4; ++occ) {
+                uint32_t dur = sd.duration;
+                if (dur == 0U || dur > POLAR_GPU_MAX_PDCCH_SYMBS) {
+                  ss_occ_cd_idx[ss_i][occ] = -1;
+                  continue;
+                }
+                ChestKey ck;
+                memset(&ck, 0, sizeof(ck));
+                ck.fd_abs_slot = req.fd_abs_slot;
+                ck.n_rb = sd.n_rb;
+                ck.rb_offset = sd.rb_offset;
+                ck.dmrs_ref = sd.dmrs_ref;
+                ck.bwp_start = sd.bwp_start;
+                ck.llr_size_symbol = (dur > 1U) ? sd.llr_size_symbol : 0U;
+                ck.dur = (uint8_t)dur;
+                memcpy(ck.freq_dom, sd.freq_dom, 6);
+                const uint64_t *rel_rb_mask_dev[POLAR_GPU_MAX_PDCCH_SYMBS] = {nullptr};
+                const uint64_t *rel_rb_mask_host[POLAR_GPU_MAX_PDCCH_SYMBS] = {nullptr};
+                uint32_t rel_freq_off[POLAR_GPU_MAX_PDCCH_SYMBS] = {0};
+                for (uint32_t rel = 0; rel < dur; ++rel) {
+                  uint32_t sym = (uint32_t)sd.start_symbs[occ] + rel;
+                  int local_s = (int)sym - (int)req.start_symb;
+                  if (local_s >= 0 && local_s < nsym) {
+                    uint64_t x2tmp = (((uint64_t)local_fep_cfg.symbols_per_slot * req.slot_rx + sym + 1ULL) *
+                                      (((uint64_t)sd.scrambling_id << 1) + 1ULL));
+                    x2tmp <<= 17;
+                    x2tmp += ((uint64_t)sd.scrambling_id << 1);
+                    ck.fd_sym_ptr[rel] = sym_fd_ptr[local_s];
+                    ck.dmrs_gold_idx[rel] = get_gold_idx((uint32_t)(x2tmp % (1ULL << 31)));
+                    rel_rb_mask_dev[rel] = sym_fd_rb_mask[local_s];
+                    rel_rb_mask_host[rel] = sym_fd_rb_mask_host[local_s];
+                    rel_freq_off[rel] = sym_freq_off[local_s];
+                  } else {
+                    ck.fd_sym_ptr[rel] = reinterpret_cast<const int16_t *>(1);
+                    ck.dmrs_gold_idx[rel] = -1;
+                  }
+                }
+                int found = -1;
+                for (int d = 0; d < num_dedup; ++d) {
+                  if (memcmp(&chest_dedup[d].key, &ck, sizeof(ChestKey)) == 0) {
+                    found = d;
+                    break;
+                  }
+                }
+                if (found < 0 && num_dedup < 64) {
+                  found = num_dedup++;
+                  auto &cd = chest_dedup[found];
+                  cd.key = ck;
+                  for (uint32_t rel = 0; rel < dur; ++rel) {
+                    cd.fd_rb_mask_dev[rel] = rel_rb_mask_dev[rel];
+                    cd.freq_offset[rel] = rel_freq_off[rel];
+                    memset(cd.reg_nonzero_bits[rel], 0, sizeof(cd.reg_nonzero_bits[rel]));
+                  }
+                  cd.emitted = false;
+                  cd.llr_base = 0U;
+                  // Build exact active-RB nonzero bitmask matching pdcch_chest_llr_kernel
+                  uint16_t active_rbs[276];
+                  int cnt = 0;
+                  int start = (int)sd.rb_offset / 6;
+                  int size = (int)sd.n_rb / 6;
+                  for (int rbg = start; rbg < start + size && cnt + 6 <= 276; ++rbg) {
+                    if ((sd.freq_dom[rbg >> 3] & (1 << (7 - (rbg & 7)))) == 0) continue;
+                    for (int r = 0; r < 6; ++r) {
+                      active_rbs[cnt++] = (uint16_t)(rbg * 6 + r);
+                    }
+                  }
+                  cd.num_active_rbs = (uint16_t)cnt;
+                  bool any_nz = false;
+                  for (uint32_t rel = 0; rel < dur; ++rel) {
+                    if (ck.fd_sym_ptr[rel] == reinterpret_cast<const int16_t *>(1)) continue;
+                    const uint64_t *hm = rel_rb_mask_host[rel];
+                    for (int idx = 0; idx < cnt; ++idx) {
+                      uint32_t abs_rb = (uint32_t)active_rbs[idx] + (uint32_t)sd.bwp_start;
+                      bool nz = !hm || ((hm[abs_rb >> 6] & (1ULL << (abs_rb & 63U))) != 0ULL);
+                      if (nz) {
+                        cd.reg_nonzero_bits[rel][idx >> 6] |= (1ULL << (idx & 63));
+                        any_nz = true;
+                      }
+                    }
+                  }
+                  cd.any_rb_nonzero = any_nz;
+                }
+                ss_occ_cd_idx[ss_i][occ] = found;
+              }
+            }
+
+            auto &sl = slices[free_b][ns];
+            sl.slot = u;
+            sl.offset = 0;
+            sl.count = n;
+            sl.deduped = true;
+            auto &ue_slot = region->slots[u];
+            bool needs_gpu = false;
+
+            for (int c = 0; c < n; ++c) {
+              const auto &fc = req.cands[c];
+              int cd_idx = (fc.ss_idx < POLAR_GPU_MAX_SS && fc.occ < 4) ? ss_occ_cd_idx[fc.ss_idx][fc.occ] : -1;
+              if (cd_idx < 0) {
+                sl.cand_src[c] = -1;
+                total_prb_skip_cands++;
+                continue;
+              }
+              auto &cd = chest_dedup[cd_idx];
+              // Step 1: Exact CHANMOD=0 per-REG PRB activity filter
+              if (!cd.any_rb_nonzero) {
+                sl.cand_src[c] = -1;
+                total_prb_skip_cands++;
+                continue;
+              }
+              bool all_regs_active = true;
+              const uint32_t dur = cd.key.dur;
+              const uint32_t llr_sz = req.ss[fc.ss_idx].llr_size_symbol;
+              for (int r = 0; r < (int)fc.num_regs; ++r) {
+                uint32_t roff = fc.reg_llr_offset[r];
+                uint32_t rel = (dur > 1U && llr_sz > 0U) ? (roff / llr_sz) : 0U;
+                uint32_t in_sym = (dur > 1U && llr_sz > 0U) ? (roff - rel * llr_sz) : roff;
+                uint32_t idx = in_sym / 9U;
+                if (rel < dur && idx < cd.num_active_rbs) {
+                  if ((cd.reg_nonzero_bits[rel][idx >> 6] & (1ULL << (idx & 63U))) == 0ULL) {
+                    all_regs_active = false;
+                    break;
+                  }
+                }
+              }
+              if (!all_regs_active) {
+                sl.cand_src[c] = -1;
+                total_prb_skip_cands++;
+                continue;
+              }
+
+              // Step 2: Cross-batch shared SHM slot cache lookup (identical signature to UE fast path)
+              int16_t gidx = get_gold_idx(fc.c_init);
+              const PolarShmCandSig csig = polar_shm_compute_cand_sig(&req, &fc);
+              uint64_t cached_pay = 0ULL;
+              uint32_t cached_crc = 0xFFFFFFFFU;
+              if (polar_shm_cache_lookup(region, &csig, &cached_pay, &cached_crc)) {
+                ue_slot.fused.out_payload[c] = cached_pay;
+                ue_slot.fused.out_crc_xor[c] = cached_crc;
+                sl.cand_src[c] = -2;
+                total_cache_hit_cands++;
+                continue;
+              }
+
+              // Step 3: Within-batch candidate dedup
+              const uint32_t bmask = BATCH_DEDUP_SIZE - 1;
+              uint32_t bidx = (uint32_t)csig.h1 & bmask;
+              int existing_gpu_idx = -1;
+              int empty_bidx = -1;
+              for (int probe = 0; probe < 16; ++probe) {
+                uint32_t pos = (bidx + (uint32_t)probe) & bmask;
+                const auto &be = batch_dedup[pos];
+                if (be.gen != batch_dedup_gen) {
+                  empty_bidx = (int)pos;
+                  break;
+                }
+                if (be.sig.abs_slot == csig.abs_slot && be.sig.h1 == csig.h1 &&
+                    be.sig.h2 == csig.h2 && be.sig.meta == csig.meta) {
+                  existing_gpu_idx = be.gpu_idx;
+                  break;
+                }
+              }
+              if (existing_gpu_idx >= 0) {
+                sl.cand_src[c] = (int16_t)existing_gpu_idx;
+                total_dedup_hit_cands++;
+                needs_gpu = true;
+                continue;
+              }
+
+              // Lazily emit chest tasks for this unique CORESET occasion
+              if (!cd.emitted) {
+                cd.llr_base = pdcch_llr_pos;
+                uint32_t emit_stride = (dur > 1U) ? cd.key.llr_size_symbol : req.ss[fc.ss_idx].llr_size_symbol;
+                for (uint32_t rel = 0; rel < dur; ++rel) {
+                  auto &ct = h_chest_tasks[free_b][num_chest++];
+                  ct.freq_offset = cd.freq_offset[rel];
+                  ct.fd_sym_ptr = cd.key.fd_sym_ptr[rel];
+                  ct.fd_rb_mask = cd.fd_rb_mask_dev[rel];
+                  ct.llr_out_offset = pdcch_llr_pos + rel * emit_stride;
+                  ct.n_rb = cd.key.n_rb;
+                  ct.rb_offset = cd.key.rb_offset;
+                  ct.dmrs_ref = cd.key.dmrs_ref;
+                  ct.bwp_start = cd.key.bwp_start;
+                  ct.dmrs_gold_idx = cd.key.dmrs_gold_idx[rel];
+                  memcpy(ct.freq_dom, cd.key.freq_dom, 6);
+                }
+                pdcch_llr_pos += dur * emit_stride;
+                cd.emitted = true;
+              }
+
+              int gpu_idx = total_fused++;
+              auto &dst = h_fused_descs[free_b][gpu_idx];
+              dst.llr_base = cd.llr_base;
+              dst.param_idx = fc.param_idx;
+              dst.gold_idx = gidx;
+              memcpy(dst.reg_llr_offset, fc.reg_llr_offset, (size_t)fc.num_regs * sizeof(uint16_t));
+              sl.cand_src[c] = (int16_t)gpu_idx;
+              needs_gpu = true;
+
+              if (empty_bidx >= 0) {
+                auto &be = batch_dedup[empty_bidx];
+                be.gen = batch_dedup_gen;
+                be.gpu_idx = gpu_idx;
+                be.sig = csig;
+              }
+              if ((int)batch_cache_meta[free_b].size() < MAX_BATCH_CACHE_KEYS) {
+                batch_cache_meta[free_b].push_back({gpu_idx, csig});
+              }
+            }
+
+            total_fused_reqs++;
+            if (!needs_gpu) {
+              // Complete UE immediately on CPU with zero GPU launch!
+              for (int c = 0; c < n; ++c) {
+                if (sl.cand_src[c] == -1) {
+                  ue_slot.fused.out_payload[c] = 0ULL;
+                  ue_slot.fused.out_crc_xor[c] = 0xFFFFFFFFU;
+                }
+              }
+              __atomic_store_n(&ue_slot.state, POLAR_SLOT_DONE, __ATOMIC_RELEASE);
+              __atomic_fetch_add(&ue_slot.done_futex, 1U, __ATOMIC_ACQ_REL);
+              polar_futex_wake_one(&ue_slot.done_futex);
+              total_cpu_fast_ues++;
+            } else {
+              ns++;
+            }
+            continue;
+          }
+
           uint32_t ss_occ_llr_base[POLAR_GPU_MAX_SS][4];
           for (int ss_i = 0; ss_i < (int)req.num_ss && ss_i < POLAR_GPU_MAX_SS; ++ss_i) {
             const auto &sd = req.ss[ss_i];
             for (int occ = 0; occ < (int)sd.num_mon_occ && occ < 4; ++occ) {
-              ss_occ_llr_base[ss_i][occ] = pdcch_llr_pos;
               uint32_t dur = sd.duration;
+              ss_occ_llr_base[ss_i][occ] = pdcch_llr_pos;
               for (uint32_t rel = 0; rel < dur; ++rel) {
                 uint32_t sym = (uint32_t)sd.start_symbs[occ] + rel;
                 int local_s = (int)sym - (int)req.start_symb;
@@ -1064,6 +1439,7 @@ int main(int argc, char **argv)
                 auto &ct = h_chest_tasks[free_b][num_chest++];
                 ct.freq_offset = sym_freq_off[local_s];
                 ct.fd_sym_ptr = sym_fd_ptr[local_s];
+                ct.fd_rb_mask = sym_fd_rb_mask[local_s];
                 ct.llr_out_offset = pdcch_llr_pos + rel * sd.llr_size_symbol;
                 ct.n_rb = sd.n_rb;
                 ct.rb_offset = sd.rb_offset;
@@ -1084,7 +1460,11 @@ int main(int argc, char **argv)
             dst.gold_idx = get_gold_idx(fc.c_init);
             memcpy(dst.reg_llr_offset, fc.reg_llr_offset, (size_t)fc.num_regs * sizeof(uint16_t));
           }
-          slices[free_b][ns++] = {u, total_fused, n};
+          auto &sl = slices[free_b][ns++];
+          sl.slot = u;
+          sl.offset = total_fused;
+          sl.count = n;
+          sl.deduped = false;
           total_fused += n;
           total_fused_reqs++;
         }
@@ -1165,8 +1545,10 @@ int main(int argc, char **argv)
           fd_host->daemon_telem.pdcch_avg_ues = (float)avg_ues;
           fd_host->daemon_telem.pdcch_batches_sec = (uint32_t)(total_batches / 2ULL);
         }
-        fprintf(stdout, "[GPU_DAEMON] active_ues=%d batches=%lu cands=%lu fused=%lu avg_cands=%.1f avg_ues=%.1f in=%.1fus gpu=%.1fus out=%.1fus\n",
+        fprintf(stdout, "[GPU_DAEMON] active_ues=%d batches=%lu cands=%lu fused=%lu cpu_fast=%lu prb_skip=%lu cache_hit=%lu dedup=%lu avg_cands=%.1f avg_ues=%.1f in=%.1fus gpu=%.1fus out=%.1fus\n",
                 active_ues, (unsigned long)total_batches, (unsigned long)total_cands, (unsigned long)total_fused_reqs,
+                (unsigned long)total_cpu_fast_ues, (unsigned long)total_prb_skip_cands,
+                (unsigned long)total_cache_hit_cands, (unsigned long)total_dedup_hit_cands,
                 avg_batch, avg_ues, avg_in, avg_gpu, avg_out);
         fflush(stdout);
       }
@@ -1174,6 +1556,11 @@ int main(int argc, char **argv)
       total_cands = 0;
       total_ue_reqs = 0;
       total_fused_reqs = 0;
+      total_skipped_empty = 0;
+      total_prb_skip_cands = 0;
+      total_cache_hit_cands = 0;
+      total_dedup_hit_cands = 0;
+      total_cpu_fast_ues = 0;
       sum_in_ns = sum_gpu_ns = 0;
       last_stat = now;
     }

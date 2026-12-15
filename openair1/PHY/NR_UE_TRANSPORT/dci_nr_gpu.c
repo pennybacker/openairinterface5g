@@ -126,6 +126,27 @@ bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rx
     return false;
   }
 
+  // Zero-syscall fast path: if none of the UE's PDCCH symbols have TX energy in /oai_oru_fd,
+  // skip descriptor building, SHM submission, and GPU daemon futex round-trip completely!
+  if (ue->fd_ifdevice && ue->fd_ifdevice->get_fd_shm_dl_sym_mask) {
+    uint16_t dl_mask = ue->fd_ifdevice->get_fd_shm_dl_sym_mask(ue->fd_ifdevice);
+    uint16_t need_mask = (uint16_t)(((1U << num_symbs) - 1U) << start_symb_pdcch);
+    if ((dl_mask & need_mask) == 0U) {
+      fapi_nr_dci_indication_t dci_ind = {.SFN = proc->frame_rx, .slot = proc->nr_slot_rx, .number_of_dcis = 0};
+      nr_downlink_indication_t dl_indication = (nr_downlink_indication_t){.gNB_index = proc->gNB_id,
+                                                                          .module_id = ue->Mod_id,
+                                                                          .cc_id = ue->CC_id,
+                                                                          .hfn = proc->hfn_rx,
+                                                                          .frame = proc->frame_rx,
+                                                                          .slot = proc->nr_slot_rx,
+                                                                          .phy_data = phy_data,
+                                                                          .dci_ind = &dci_ind};
+      ue->if_inst->dl_indication(&dl_indication);
+      phy_pdcch_config->nb_search_space = 0;
+      return false;
+    }
+  }
+
   static int fep_reg_state = 0;
   if (fep_reg_state == 0) {
     int rc = g_polar_gpu_itf.nrPolar_coding_register_fep(fp->ofdm_symbol_size,
@@ -201,11 +222,13 @@ bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rx
     int f_bundle_j_list[max_bundles > 0 ? max_bundles : 1];
     bool f_bundle_built = false;
 
-    // Small direct-mapped cache for static CORESET (CCE, L) -> reg_offs[] mapping
+    // Small direct-mapped cache for static CORESET (CCE, L) -> reg_offs[] and absolute PRB bitmask
     enum { REG_CACHE_SIZE = 128 };
     typedef struct {
       uint64_t key;
+      uint64_t fd_key;
       uint16_t reg_offs[POLAR_GPU_MAX_REGS_PER_CAND];
+      uint64_t abs_rb_mask[5];
     } reg_cache_entry_t;
     static __thread reg_cache_entry_t reg_cache[REG_CACHE_SIZE];
 
@@ -215,11 +238,41 @@ bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rx
                                  | ((uint64_t)(coreset->InterleaverSize & 0xf) << 16)
                                  | ((uint64_t)(coreset->ShiftIndex & 0x3ff) << 20)
                                  | ((uint64_t)(llr_size_symbol & 0x3fff) << 30);
+    uint64_t fd_key = 0ULL;
+    memcpy(&fd_key, coreset->frequency_domain_resource, 6);
+    fd_key ^= ((uint64_t)rel15->BWPStart << 48) ^ ((uint64_t)rb_offset << 56);
 
     const uint32_t pdcch_c_init =
         (((uint32_t)coreset->scrambling_rnti << 16) + coreset->pdcch_dmrs_scrambling_id) % (1U << 31);
 
+    const bool use_rb_filter = (ue->fd_ifdevice && ue->fd_ifdevice->get_fd_shm_dl_rb_mask && dur <= POLAR_GPU_MAX_PDCCH_SYMBS);
+    uint16_t active_rbs[276];
+    int num_active_rbs = 0;
+    bool active_rbs_built = false;
+
     for (int m = 0; m < num_mon_occ; m++) {
+      uint64_t occ_rbm_buf[5];
+      const uint64_t *occ_rbm = NULL;
+      if (use_rb_filter) {
+        const uint64_t *m0 = ue->fd_ifdevice->get_fd_shm_dl_rb_mask(ue->fd_ifdevice, (int)start_symbs[m]);
+        if (m0) {
+          if (dur == 1) {
+            occ_rbm = m0;
+          } else {
+            memcpy(occ_rbm_buf, m0, sizeof(occ_rbm_buf));
+            bool ok = true;
+            for (int rel = 1; rel < dur; rel++) {
+              const uint64_t *mr = ue->fd_ifdevice->get_fd_shm_dl_rb_mask(ue->fd_ifdevice, (int)start_symbs[m] + rel);
+              if (!mr) { ok = false; break; }
+              for (int w = 0; w < 5; w++) occ_rbm_buf[w] &= mr[w];
+            }
+            if (ok) occ_rbm = occ_rbm_buf;
+          }
+          if (occ_rbm && (occ_rbm[0] | occ_rbm[1] | occ_rbm[2] | occ_rbm[3] | occ_rbm[4]) == 0ULL) {
+            continue;
+          }
+        }
+      }
       for (int j = 0; j < rel15->number_of_candidates; j++) {
         int CCEind = rel15->CCE[j];
         int L = rel15->L[j];
@@ -229,7 +282,7 @@ bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rx
         const uint64_t ckey = ss_key_base | ((uint64_t)(CCEind & 0xff) << 44) | ((uint64_t)(L & 0x1f) << 52) | (1ULL << 63);
         const uint32_t slot_hash = (uint32_t)((ckey ^ (ckey >> 17) ^ (ckey >> 37) ^ (ckey >> 49)) & (REG_CACHE_SIZE - 1));
         reg_cache_entry_t *ce = &reg_cache[slot_hash];
-        if (ce->key != ckey) {
+        if (ce->key != ckey || ce->fd_key != fd_key) {
           if (!f_bundle_built) {
             int c_it = 0, r_it = 0;
             for (int nb = 0; nb < max_bundles; nb++) {
@@ -246,6 +299,16 @@ bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rx
             }
             f_bundle_built = true;
           }
+          if (!active_rbs_built) {
+            const int rbg_start = rb_offset / 6;
+            const int rbg_size = n_rb / 6;
+            num_active_rbs = 0;
+            for (int rbg = rbg_start; rbg < rbg_start + rbg_size && num_active_rbs + 6 <= 276; rbg++) {
+              if ((coreset->frequency_domain_resource[rbg >> 3] & (1 << (7 - (rbg & 7)))) == 0) continue;
+              for (int r = 0; r < 6; r++) active_rbs[num_active_rbs++] = (uint16_t)(rbg * 6 + r);
+            }
+            active_rbs_built = true;
+          }
 
           int start_bund_cand = CCEind * num_bundles_per_cce;
           int max_bund_per_cand = L * num_bundles_per_cce;
@@ -259,20 +322,36 @@ bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rx
             }
           }
 
+          memset(ce->abs_rb_mask, 0, sizeof(ce->abs_rb_mask));
           int reg_idx = 0;
           for (int symbol_idx = 0; symbol_idx < dur; symbol_idx++) {
             for (int cce_cnt = 0; cce_cnt < L; cce_cnt++) {
               for (int kb = 0; kb < num_bundles_per_cce; kb++) {
                 int f = f_ord[kb + cce_cnt * num_bundles_per_cce];
                 for (int rb_i = 0; rb_i < B_rb; rb_i++) {
-                  ce->reg_offs[reg_idx++] = (uint16_t)(symbol_idx * llr_size_symbol + (f * B_rb + rb_i) * RE_PER_RB_OUT_DMRS);
+                  int act_idx = f * B_rb + rb_i;
+                  ce->reg_offs[reg_idx++] = (uint16_t)(symbol_idx * llr_size_symbol + act_idx * RE_PER_RB_OUT_DMRS);
+                  if (symbol_idx == 0 && act_idx < num_active_rbs) {
+                    uint32_t abs_rb = (uint32_t)active_rbs[act_idx] + (uint32_t)rel15->BWPStart;
+                    if (abs_rb < 320U) ce->abs_rb_mask[abs_rb >> 6] |= (1ULL << (abs_rb & 63U));
+                  }
                 }
               }
             }
           }
           ce->key = ckey;
+          ce->fd_key = fd_key;
         }
         const uint16_t *reg_offs = ce->reg_offs;
+
+        if (occ_rbm &&
+            (((ce->abs_rb_mask[0] & occ_rbm[0]) != ce->abs_rb_mask[0]) ||
+             ((ce->abs_rb_mask[1] & occ_rbm[1]) != ce->abs_rb_mask[1]) ||
+             ((ce->abs_rb_mask[2] & occ_rbm[2]) != ce->abs_rb_mask[2]) ||
+             ((ce->abs_rb_mask[3] & occ_rbm[3]) != ce->abs_rb_mask[3]) ||
+             ((ce->abs_rb_mask[4] & occ_rbm[4]) != ce->abs_rb_mask[4]))) {
+          continue;
+        }
 
         for (int k = 0; k < rel15->num_dci_options; k++) {
           int dci_length = rel15->dci_length_options[k];
@@ -305,6 +384,16 @@ bool nr_ue_pdcch_gpu_submit_async(int ue_idx, PHY_VARS_NR_UE *ue, const UE_nr_rx
   req->num_candidates = (uint16_t)num_batch;
   ctx->num_batch = num_batch;
   if (num_batch == 0) {
+    fapi_nr_dci_indication_t dci_ind = {.SFN = proc->frame_rx, .slot = proc->nr_slot_rx, .number_of_dcis = 0};
+    nr_downlink_indication_t dl_indication = (nr_downlink_indication_t){.gNB_index = proc->gNB_id,
+                                                                        .module_id = ue->Mod_id,
+                                                                        .cc_id = ue->CC_id,
+                                                                        .hfn = proc->hfn_rx,
+                                                                        .frame = proc->frame_rx,
+                                                                        .slot = proc->nr_slot_rx,
+                                                                        .phy_data = phy_data,
+                                                                        .dci_ind = &dci_ind};
+    ue->if_inst->dl_indication(&dl_indication);
     phy_pdcch_config->nb_search_space = 0;
     return false;
   }

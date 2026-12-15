@@ -121,20 +121,41 @@ void oru_fd_shm_write_dl_symbol(uint64_t abs_slot, int symbol, const c16_t *tx_d
 {
   if (!g_fd_shm) return;
   const uint32_t ring_idx = (uint32_t)(abs_slot % g_fd_shm->dl_ring_slots);
-  const uint32_t n_sc = g_fd_shm->n_sc_dl;
+  const uint32_t n_rb = g_fd_shm->n_rb_dl;
   uint64_t *slot_abs = oai_fd_dl_slot_abs(g_fd_shm, g_fd_shm);
   uint16_t *sym_mask = oai_fd_dl_sym_mask(g_fd_shm, g_fd_shm);
 
   if (slot_abs[ring_idx] != abs_slot) {
-    memset(oai_fd_dl_grid(g_fd_shm, g_fd_shm, ring_idx, 0),
+    __atomic_store_n(&sym_mask[ring_idx], 0U, __ATOMIC_RELEASE);
+    memset(oai_fd_dl_rb_mask(g_fd_shm, g_fd_shm, ring_idx, 0),
            0,
-           (size_t)OAI_FD_SHM_SYMS_PER_SLOT * g_fd_shm->sc_stride * sizeof(oai_fd_c16_t));
-    sym_mask[ring_idx] = 0;
+           (size_t)OAI_FD_SHM_SYMS_PER_SLOT * OAI_FD_SHM_RB_WORDS * sizeof(uint64_t));
     slot_abs[ring_idx] = abs_slot;
   }
-  memcpy(oai_fd_dl_grid(g_fd_shm, g_fd_shm, ring_idx, (uint32_t)symbol),
-         tx_data_f,
-         (size_t)n_sc * sizeof(oai_fd_c16_t));
+
+  uint64_t rb_bits[OAI_FD_SHM_RB_WORDS] = {0};
+  uint32_t active_rbs = 0;
+  oai_fd_c16_t *dst_sym = oai_fd_dl_grid(g_fd_shm, g_fd_shm, ring_idx, (uint32_t)symbol);
+  const uint8_t *src_bytes = (const uint8_t *)tx_data_f;
+  for (uint32_t rb = 0; rb < n_rb; ++rb) {
+    const uint8_t *p = src_bytes + (size_t)rb * 48U;
+    uint64_t w0, w1, w2, w3, w4, w5;
+    memcpy(&w0, p, 8);
+    memcpy(&w1, p + 8, 8);
+    memcpy(&w2, p + 16, 8);
+    memcpy(&w3, p + 24, 8);
+    memcpy(&w4, p + 32, 8);
+    memcpy(&w5, p + 40, 8);
+    if ((w0 | w1 | w2 | w3 | w4 | w5) != 0ULL) {
+      rb_bits[rb >> 6] |= (1ULL << (rb & 63U));
+      memcpy(dst_sym + (size_t)rb * 12U, p, 48U);
+      active_rbs++;
+    }
+  }
+  if (active_rbs == 0U) {
+    return;
+  }
+  memcpy(oai_fd_dl_rb_mask(g_fd_shm, g_fd_shm, ring_idx, (uint32_t)symbol), rb_bits, sizeof(rb_bits));
   __atomic_fetch_or(&sym_mask[ring_idx], (uint16_t)(1U << symbol), __ATOMIC_RELEASE);
 }
 
@@ -184,8 +205,7 @@ void oru_fd_shm_read_ul_symbol(uint64_t fs_key, int symbol, int nb_rx, int n_sc_
   uint64_t *comb_abs = oai_fd_ul_comb_abs(g_fd_shm, g_fd_shm);
 
   bool gpu_ul_ok = false;
-  if (__atomic_load_n(&g_fd_shm->chanmod_enabled, __ATOMIC_ACQUIRE)
-      && __atomic_load_n(&g_fd_shm->ul_chanmod_ready, __ATOMIC_ACQUIRE)) {
+  if (__atomic_load_n(&g_fd_shm->ul_chanmod_ready, __ATOMIC_ACQUIRE)) {
     if (__atomic_load_n(&comb_abs[ul_idx], __ATOMIC_ACQUIRE) != fs_key) {
       __atomic_store_n(&g_fd_shm->ul_chanmod_req_slot, fs_key, __ATOMIC_RELEASE);
       __atomic_fetch_add(&g_fd_shm->ul_chanmod_doorbell, 1U, __ATOMIC_ACQ_REL);
@@ -217,9 +237,21 @@ void oru_fd_shm_read_ul_symbol(uint64_t fs_key, int symbol, int nb_rx, int n_sc_
       if ((__atomic_load_n(&us->ul_sym_mask[ul_idx], __ATOMIC_ACQUIRE) & sym_bit) == 0)
         continue;
       const oai_fd_c16_t *src = oai_fd_ue_ul_grid(g_fd_shm, g_fd_shm, u, ul_idx, (uint32_t)symbol);
-      for (uint32_t k = 0; k < n_sc; k++) {
-        out[k].r = fd_sat16((int32_t)out[k].r + (int32_t)src[k].r);
-        out[k].i = fd_sat16((int32_t)out[k].i + (int32_t)src[k].i);
+      const uint32_t n_rb = g_fd_shm->n_rb_ul;
+      const uint64_t *rb_mask = us->ul_rb_mask[ul_idx][symbol];
+      for (uint32_t w = 0; w < OAI_FD_SHM_RB_WORDS; ++w) {
+        uint64_t bits = rb_mask[w];
+        while (bits) {
+          uint32_t b = (uint32_t)__builtin_ctzll(bits);
+          bits &= bits - 1ULL;
+          uint32_t rb = (w << 6) + b;
+          if (rb >= n_rb) continue;
+          uint32_t k0 = rb * 12U;
+          for (uint32_t k = k0; k < k0 + 12U; k++) {
+            out[k].r = fd_sat16((int32_t)out[k].r + (int32_t)src[k].r);
+            out[k].i = fd_sat16((int32_t)out[k].i + (int32_t)src[k].i);
+          }
+        }
       }
     }
   }

@@ -626,7 +626,10 @@ static int nr_ue_process_dci_ul_01(NR_UE_MAC_INST_t *mac,
     csi_report = nr_ue_aperiodic_csi_reporting(mac, dci->csi_request, dci->time_domain_assignment.val, &csi_K2);
 
   /* SRS_REQUEST */
-  AssertFatal(dci->srs_request.nbits == 2, "If SUL is supported in the cell, there is an additional bit in SRS request field\n");
+  if (dci->srs_request.nbits != 2) {
+    LOG_W(NR_MAC, "Ignoring DCI 1_1 with unexpected srs_request.nbits=%d (likely PDCCH false alarm)\n", dci->srs_request.nbits);
+    return -1;
+  }
   if (dci->srs_request.val > 0)
     nr_ue_aperiodic_srs_scheduling(mac, dci->srs_request.val, frame, slot);
 
@@ -1610,7 +1613,10 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   }
 
   /* SRS_REQUEST */
-  AssertFatal(dci->srs_request.nbits == 2, "If SUL is supported in the cell, there is an additional bit in SRS request field\n");
+  if (dci->srs_request.nbits != 2) {
+    LOG_W(NR_MAC, "Ignoring DCI 1_1 with unexpected srs_request.nbits=%d (likely PDCCH false alarm)\n", dci->srs_request.nbits);
+    return -1;
+  }
   if (dci->srs_request.val > 0)
     nr_ue_aperiodic_srs_scheduling(mac, dci->srs_request.val, frame, slot);
   /* CBGTI */
