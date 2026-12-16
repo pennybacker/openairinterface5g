@@ -21,10 +21,9 @@ typedef struct {
   volatile callback_function_t callback;
   volatile callback_data_t callback_data;
   _Atomic bool exit;
-  void (*terminate)(void *this);
+  bool has_thread;
   pthread_t thread_id;
   pthread_mutex_t mutex;
-  pthread_cond_t cond;
 } time_source_common_t;
 
 typedef struct {
@@ -33,6 +32,7 @@ typedef struct {
 
 typedef struct {
   time_source_common_t common;
+  pthread_mutex_t callback_mutex;
   volatile uint64_t iq_samples_count;
   volatile uint64_t iq_samples_per_second;
 } time_source_iq_t;
@@ -40,12 +40,6 @@ typedef struct {
 static void init_mutex(time_source_common_t *t)
 {
   int ret = pthread_mutex_init(&t->mutex, NULL);
-  DevAssert(ret == 0);
-}
-
-static void init_cond(time_source_common_t *t)
-{
-  int ret = pthread_cond_init(&t->cond, NULL);
   DevAssert(ret == 0);
 }
 
@@ -58,18 +52,6 @@ static void lock(time_source_common_t *t)
 static void unlock(time_source_common_t *t)
 {
   int ret = pthread_mutex_unlock(&t->mutex);
-  DevAssert(ret == 0);
-}
-
-static void condwait(time_source_common_t *t)
-{
-  int ret = pthread_cond_wait(&t->cond, &t->mutex);
-  DevAssert(ret == 0);
-}
-
-static void condsignal(time_source_common_t *t)
-{
-  int ret = pthread_cond_signal(&t->cond);
   DevAssert(ret == 0);
 }
 
@@ -130,46 +112,10 @@ static void *time_source_realtime_thread(void *ts)
   return (void *)0;
 }
 
-static void *time_source_iq_samples_thread(void *ts)
-{
-  time_source_iq_t *time_source = ts;
-
-  while (!time_source->common.exit) {
-    /* wait until we have at least 1ms of IQ samples */
-    lock(&time_source->common);
-    while (!time_source->common.exit
-           && (time_source->iq_samples_per_second == 0
-              || time_source->iq_samples_count < time_source->iq_samples_per_second / 1000))
-      condwait(&time_source->common);
-    time_source->iq_samples_count -= time_source->iq_samples_per_second / 1000;
-    unlock(&time_source->common);
-
-    if (time_source->common.exit)
-      break;
-
-    /* tick */
-    lock(&time_source->common);
-    void (*callback)(void *callback_data) = time_source->common.callback;
-    void *callback_data = time_source->common.callback_data;
-    unlock(&time_source->common);
-    if (callback != NULL)
-      callback(callback_data);
-  }
-
-  return (void *)0;
-}
-
-static void time_source_iq_samples_terminate(void *ts)
-{
-  time_source_iq_t *time_source = ts;
-  condsignal(&time_source->common);
-}
-
 time_source_t *new_time_source(time_source_type_t type)
 {
   time_source_t *ret = NULL;
   void *(*thread_function)(void *) = NULL;
-  void (*terminate_function)(void *) = NULL;
   char *thread_function_name = NULL;
 
   switch (type) {
@@ -182,9 +128,8 @@ time_source_t *new_time_source(time_source_type_t type)
     }
     case TIME_SOURCE_IQ_SAMPLES: {
       time_source_iq_t *ts = calloc_or_fail(1, sizeof(*ts));
-      thread_function = time_source_iq_samples_thread;
-      terminate_function = time_source_iq_samples_terminate;
-      thread_function_name = "time source iq samples";
+      int ret_m = pthread_mutex_init(&ts->callback_mutex, NULL);
+      DevAssert(ret_m == 0);
       ret = ts;
       break;
     }
@@ -193,9 +138,10 @@ time_source_t *new_time_source(time_source_type_t type)
   time_source_common_t *c = ret;
   c->type = type;
   init_mutex(c);
-  init_cond(c);
-  c->terminate = terminate_function;
-  threadCreate(&c->thread_id, thread_function, c, thread_function_name, -1, SCHED_OAI);
+  if (thread_function != NULL) {
+    c->has_thread = true;
+    threadCreate(&c->thread_id, thread_function, c, thread_function_name, -1, SCHED_OAI);
+  }
 
   return ret;
 }
@@ -204,9 +150,13 @@ void free_time_source(time_source_t *ts)
 {
   time_source_common_t *time_source = ts;
   time_source->exit = true;
-  if (time_source->terminate != NULL)
-    time_source->terminate(time_source);
-  wait_thread_termination(time_source);
+  if (time_source->has_thread)
+    wait_thread_termination(time_source);
+  if (time_source->type == TIME_SOURCE_IQ_SAMPLES) {
+    time_source_iq_t *iq = ts;
+    int ret = pthread_mutex_destroy(&iq->callback_mutex);
+    DevAssert(ret == 0);
+  }
   free(time_source);
 }
 
@@ -241,6 +191,22 @@ void time_source_iq_add(time_source_t *ts,
     time_source->iq_samples_per_second = iq_samples_per_second;
   AssertFatal(time_source->iq_samples_per_second == iq_samples_per_second, "unsupported change of value 'IQ samples per second'\n");
 
-  condsignal(&time_source->common);
+  const uint64_t samples_per_ms = time_source->iq_samples_per_second / 1000;
+  uint64_t ticks = 0;
+  if (samples_per_ms > 0 && time_source->iq_samples_count >= samples_per_ms) {
+    ticks = time_source->iq_samples_count / samples_per_ms;
+    time_source->iq_samples_count -= ticks * samples_per_ms;
+  }
+  void (*callback)(void *callback_data) = time_source->common.callback;
+  void *callback_data = time_source->common.callback_data;
   unlock(&time_source->common);
+
+  if (callback != NULL && ticks > 0) {
+    int ret = pthread_mutex_lock(&time_source->callback_mutex);
+    DevAssert(ret == 0);
+    for (uint64_t t = 0; t < ticks; t++)
+      callback(callback_data);
+    ret = pthread_mutex_unlock(&time_source->callback_mutex);
+    DevAssert(ret == 0);
+  }
 }

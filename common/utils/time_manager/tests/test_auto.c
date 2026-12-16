@@ -92,6 +92,55 @@ static int standalone_iq_samples(void)
          && x2ap_tick_count == 1000;
 }
 
+/* return 1 if ok, 0 if error */
+static int standalone_iq_samples_batch_and_remainder(void)
+{
+  time_manager_tick_function_t tick_functions[] = {
+    nr_pdcp_ms_tick,
+    nr_rlc_ms_tick,
+    x2ap_ms_tick
+  };
+  int tick_functions_count = sizeofArray(tick_functions);
+  time_manager_start(tick_functions, tick_functions_count, TIME_SOURCE_IQ_SAMPLES);
+
+  /* 2000 samples/s => 2 samples/ms.
+   * 1) Multi-tick single call: 10 samples => 5 ticks immediately.
+   */
+  time_manager_iq_samples(10, 2000);
+  if (rlc_tick_count != 5 || pdcp_tick_count != 5 || x2ap_tick_count != 5) {
+    time_manager_finish();
+    return 0;
+  }
+
+  /* 2) Sub-ms chunk does not trigger a tick until remainder reaches 1 ms. */
+  time_manager_iq_samples(1, 2000);
+  if (rlc_tick_count != 5 || pdcp_tick_count != 5 || x2ap_tick_count != 5) {
+    time_manager_finish();
+    return 0;
+  }
+  time_manager_iq_samples(1, 2000);
+  if (rlc_tick_count != 6 || pdcp_tick_count != 6 || x2ap_tick_count != 6) {
+    time_manager_finish();
+    return 0;
+  }
+
+  /* 3) Non-divisible chunks (3 samples/call x 100 = 300 samples = +150 ticks). */
+  for (int i = 0; i < 100; i++)
+    time_manager_iq_samples(3, 2000);
+
+  time_manager_finish();
+
+  LOG_I(UTIL,
+        "standalone iq-samples batch/remainder: rlc ticks: %d pdcp ticks: %d x2ap ticks: %d\n",
+        rlc_tick_count,
+        pdcp_tick_count,
+        x2ap_tick_count);
+
+  return rlc_tick_count == 156
+         && pdcp_tick_count == 156
+         && x2ap_tick_count == 156;
+}
+
 #if 0
 /* disabled - CI fails too much on those */
 
@@ -238,6 +287,18 @@ int main(int argc, char **argv)
     LOG_I(UTIL, "standalone iq-samples: OK\n");
   else {
     LOG_E(UTIL, "standalone iq-samples: ERROR\n");
+    err = 1;
+  }
+
+  /* test standalone iq-samples batching & remainder accumulation */
+  rlc_tick_count = 0;
+  pdcp_tick_count = 0;
+  x2ap_tick_count = 0;
+  ret = standalone_iq_samples_batch_and_remainder();
+  if (ret == 1)
+    LOG_I(UTIL, "standalone iq-samples batch/remainder: OK\n");
+  else {
+    LOG_E(UTIL, "standalone iq-samples batch/remainder: ERROR\n");
     err = 1;
   }
 
