@@ -1037,24 +1037,36 @@ void receive_prach(ORU_t *oru, int frame, int slot, int symbol, int prach_symbol
     rxdataF_ptr[aarx] = rxdataF[aarx];
   }
   const oru_codebook_t *cb = &oru->ul_codebook;
-  if (cb->nb_fh_streams <= 0) {
+  if (cb->nb_fh_streams <= 0 && !oru->dynamic_bfw) {
     oru_fh_rx_send_prach(oru->fronthaul, (uint32_t **)rxdataF_ptr, ru->nb_rx, frame, slot, symbol);
     return;
   }
 
-  // Codebook mode: PRACH goes out in beam space like PUSCH - one stream per fronthaul stream, each
-  // combined with the beam the DU declared for it in the section type 3 C-Plane.
-  const int nb_streams = cb->nb_fh_streams;
+  // Codebook / dynamic BFW mode: PRACH goes out in beam space like PUSCH - one stream per
+  // fronthaul stream, each combined with the dynamic BFW (if present) or static codebook beam.
+  const int nb_streams = cb->nb_fh_streams > 0 ? cb->nb_fh_streams : ru->nb_rx;
   c16_t beamF[nb_streams][NR_PRACH_SEQ_LEN_L];
   c16_t *beamF_ptr[nb_streams];
   for (int s = 0; s < nb_streams; s++) {
     beamF_ptr[s] = beamF[s];
-    const int beam_id = oru_fh_get_prach_beam_id(oru->fronthaul, slot, s, symbol);
-    if (beam_id < 0) {
-      memset(beamF[s], 0, sizeof(beamF[s])); // no C-Plane for this stream: write_prach_iq() skips it
+    oru_bfw_block_t *bfw = oru->dynamic_bfw ? oru_fh_get_prach_bfw(oru->fronthaul, slot, s, symbol) : NULL;
+    if (bfw != NULL) {
+      combine_ul_dynamic_fd((const c16_t *const *)rxdataF_ptr, ru->nb_rx, 0, NR_PRACH_SEQ_LEN_L, bfw, beamF[s]);
+      oru_bfw_release(bfw);
       continue;
     }
-    combine_ul_beam_fd((const c16_t *const *)rxdataF_ptr, ru->nb_rx, 0, NR_PRACH_SEQ_LEN_L, cb, beam_id, s, beamF[s]);
+    if (cb->nb_fh_streams > 0 && cb->nb_beams > 0) {
+      const int beam_id = oru_fh_get_prach_beam_id(oru->fronthaul, slot, s, symbol);
+      if (beam_id < 0) {
+        memset(beamF[s], 0, sizeof(beamF[s])); // no C-Plane for this stream: write_prach_iq() skips it
+        continue;
+      }
+      combine_ul_beam_fd((const c16_t *const *)rxdataF_ptr, ru->nb_rx, 0, NR_PRACH_SEQ_LEN_L, cb, beam_id, s, beamF[s]);
+    } else if (s < ru->nb_rx) {
+      memcpy(beamF[s], rxdataF[s], sizeof(beamF[s]));
+    } else {
+      memset(beamF[s], 0, sizeof(beamF[s]));
+    }
   }
   oru_fh_rx_send_prach(oru->fronthaul, (uint32_t **)beamF_ptr, nb_streams, frame, slot, symbol);
 }
@@ -1071,15 +1083,16 @@ static void receive_pusch(ORU_t *oru, int frame, int slot, int symbol, ul_job_t 
   int aarx = job->antenna_id;
   const oru_codebook_t *cb = &oru->ul_codebook;
   // SRS goes to the DU per RX antenna, after the FFT and before the combine: the DU estimates H from it
-  const bool beamforming = cb->nb_fh_streams > 0 && !job->srs;
+  const bool dynamic_bf = !job->srs && job->bfw != NULL;
+  const bool static_bf = !dynamic_bf && cb->nb_fh_streams > 0 && cb->nb_beams > 0 && !job->srs;
 
-  if (beamforming) {
+  if (static_bf) {
     // Codebook mode: the section's eaxc is the beam output stream, not a physical antenna.
     if (aarx < 0 || aarx >= cb->nb_fh_streams) {
       LOG_W(PHY, "[ORU south] receive_pusch: UL beam stream %d exceeds nb_fh_streams %d, dropping\n", aarx, cb->nb_fh_streams);
       return;
     }
-  } else if (aarx < 0 || aarx >= ru->nb_rx) {
+  } else if (!dynamic_bf && (aarx < 0 || aarx >= ru->nb_rx)) {
     LOG_W(PHY, "[ORU south] receive_pusch: invalid antenna_id %d\n", aarx);
     return;
   }
@@ -1090,7 +1103,9 @@ static void receive_pusch(ORU_t *oru, int frame, int slot, int symbol, ul_job_t 
   const int re1 = min((job->start_prb + job->num_prb) * NR_NB_SC_PER_RB, nbins);
 
   c16_t rxdataF[nbins] __attribute__((aligned(32)));
-  if (beamforming) {
+  if (dynamic_bf) {
+    combine_ul_dynamic_prbs(ant_fft, ru->nb_rx, nbins, job->start_prb, job->num_prb, job->bfw, rxdataF);
+  } else if (static_bf) {
     // UL Rx beamforming: combine the per-antenna FFTs via the codebook over this job's PRBs only
     combine_ul_beam_prbs(ant_fft, ru->nb_rx, nbins, job->start_prb, job->num_prb, cb, job->beam_id, aarx, rxdataF);
   } else if (re1 > re0) {
@@ -1198,11 +1213,19 @@ static void ul_fft_pool_task(void *args)
   const int nb_rx = ru->nb_rx;
   const int n = fp->ofdm_symbol_size;
 
-  // Codebook mode combines every RX antenna; passthrough only reads the antennas its jobs name.
+  // Codebook and dynamic BFW modes combine every RX antenna; passthrough only reads the antennas its jobs name.
   bool used[nb_rx];
-  const bool beamforming = oru->codebook.nb_fh_streams > 0;
+  bool need_all_rx = oru->codebook.nb_fh_streams > 0;
+  if (!need_all_rx) {
+    for (int i = 0; i < item->nb_jobs; i++) {
+      if (!item->jobs[i].srs && item->jobs[i].bfw != NULL) {
+        need_all_rx = true;
+        break;
+      }
+    }
+  }
   for (int a = 0; a < nb_rx; a++)
-    used[a] = beamforming;
+    used[a] = need_all_rx;
   for (int i = 0; i < item->nb_jobs; i++) {
     const int a = item->jobs[i].antenna_id;
     if (a >= 0 && a < nb_rx)

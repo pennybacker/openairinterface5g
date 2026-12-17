@@ -68,6 +68,25 @@ void combine_ul_beam_prbs(const c16_t *const fft_data[],
                           int stream_id,
                           c16_t *out);
 
+// UL Rx dynamic beamforming (SE 1 / first bundle of SE 11) over bins [k0, k0 + nk),
+// out[k] = sum_a bfw->weights[a] * fft_data[a][k].
+void combine_ul_dynamic_fd(const c16_t *const fft_data[],
+                           int nb_rx,
+                           int k0,
+                           int nk,
+                           const oru_bfw_block_t *bfw,
+                           c16_t *out);
+
+// UL Rx dynamic beamforming (SE 1 or per-bundle SE 11) over PRBs [start_prb, start_prb + num_prb)
+// of an nbins-wide fftshifted band.
+void combine_ul_dynamic_prbs(const c16_t *const fft_data[],
+                             int nb_rx,
+                             int nbins,
+                             int start_prb,
+                             int num_prb,
+                             const oru_bfw_block_t *bfw,
+                             c16_t *out);
+
 #ifdef __cplusplus
 }
 #endif
