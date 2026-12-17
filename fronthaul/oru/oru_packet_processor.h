@@ -6,6 +6,7 @@
 
 #include "fh_compression.h"
 #include "fh_histogram.h"
+#include "common/platform_types.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -75,6 +76,32 @@ void oru_eaxc_map_init(oru_eaxc_map_t *map, const oru_eaxc_lists_t *lists);
 // Flow of a C-Plane message: Section Type 3 is PRACH, Section Type 1 is DL, or SRS if eaxc is an SRS eAxC, else UL
 oru_flow_t oru_eaxc_classify(const oru_eaxc_map_t *map, bool prach, bool dl, uint16_t eaxc);
 
+// Dynamic C-Plane beamforming weights (O-RAN CUS Section Extension 1 or 11).
+// Allocated from a lock-free pool in oru_packet_processor and reference-counted via
+// oru_bfw_retain()/oru_bfw_release() so multi-symbol sections and concurrent DL/UL workers
+// share weights without races or per-packet heap allocation.
+typedef enum {
+  ORU_BFW_NONE = 0,
+  ORU_BFW_EXT1 = 1,
+  ORU_BFW_EXT11 = 2,
+} oru_bfw_kind_t;
+
+typedef struct oru_bfw_block {
+  int refs; // managed with __atomic_fetch_add / __atomic_fetch_sub
+  oru_bfw_kind_t kind;
+  uint8_t num_weights; // nb_tx (DL) or nb_rx (UL), 1..ORU_MAX_BF_WEIGHTS
+  uint8_t bundle_offset; // SE 11 bundleOffset (0..63)
+  uint8_t num_bund_prb; // SE 11 numBundPrb (1..255)
+  bool rad; // SE 11 RAD flag
+  uint16_t section_start_prb; // C-Plane startPrbc for SE 11 bundle indexing
+  uint16_t num_bundles; // 1 for SE 1; ceil((bundleOffset + numPrbc) / numBundPrb) for SE 11
+  c16_t *weights; // [num_bundles * num_weights], Q1.15
+  void *owner_ring; // internal: rte_ring* to return to when refs hits 0 (NULL for stack/test blocks)
+} oru_bfw_block_t;
+
+void oru_bfw_retain(oru_bfw_block_t *blk);
+void oru_bfw_release(oru_bfw_block_t *blk);
+
 // One continuous PRB run, decompressed. read_dl_iq_streams() returns these ungrouped - more than
 // one stream can share an ant_id (multiple beams on one eaxc) or a beam_id (one beam split across
 // sections). Placing/summing into the final per-antenna buffer is the caller's job.
@@ -84,6 +111,7 @@ typedef struct {
   int start_prb;
   int num_prb;
   uint32_t *iq; // num_prb * NR_NB_SC_PER_RB samples (same packed format as txdataF elsewhere)
+  oru_bfw_block_t *bfw; // optional dynamic BFWs (SE 1 / SE 11); caller must call oru_bfw_release()
 } dl_iq_stream_t;
 
 typedef struct {
@@ -105,6 +133,7 @@ typedef struct {
   uint16_t beam_id; // beam this section was declared under (UL Rx beamforming)
   int start_prb;
   int num_prb;
+  oru_bfw_block_t *bfw; // optional dynamic BFWs (SE 1 / SE 11); caller must call oru_bfw_release()
 } ul_job_t;
 
 typedef struct {
@@ -133,6 +162,7 @@ typedef struct {
   uint64_t cplane_err_sect_ext11; // malformed ext11: bad extLen or doesn't decode
   uint64_t cplane_err_sect_ext_chain; // ef promises an extension but the packet ends
   uint64_t cplane_err_sect_ext_other; // malformed extension of another type: bad extLen
+  uint64_t cplane_bfw_pool_exhausted; // dynamic BFW pool empty when decoding SE 1 / SE 11
   uint64_t cplane_err_comp_meth; // UL or PRACH message dropped: unsupported udCompMeth with dynamic compression
   uint64_t uplane_err_late;
   uint64_t uplane_err_early;
@@ -221,12 +251,16 @@ int read_dl_iq_streams(void *context,
 // Beam the DU declared (C-Plane section type 3 beamId) for PRACH stream `aarx` at `symbol` of `slot_in_frame`, or -1
 // when no PRACH C-Plane section covers that symbol.
 int get_prach_beam_id(void *context, int slot_in_frame, int aarx, int symbol);
+// Dynamic BFW block (retained reference) for PRACH stream `aarx` at `symbol` of `slot_in_frame`, or NULL if none.
+// Caller must call oru_bfw_release() on a non-NULL return.
+oru_bfw_block_t *get_prach_bfw(void *context, int slot_in_frame, int aarx, int symbol);
 int get_ready_job_count(void *context);
 int poll_ul_job(void *context, ul_job_t *job);
 void get_dl_symbol_bitmask(void *context, const uint8_t **bitmask, uint16_t *bit_length);
 
 void test_get_dl_cplane_info(void *context, uint64_t target_absolute_symbol, int ant_id, bool *cplane_received, int *section_id, int *expected_iq);
 void test_get_prach_cplane_info(void *context, int slot, uint16_t eaxc, bool *active, int *section_id, int *num_prb);
+void test_get_bfw_pool_free_counts(void *context, unsigned int *small_free, unsigned int *bundle_free);
 
 #ifdef __cplusplus
 }

@@ -210,6 +210,13 @@ int oru_fh_get_prach_beam_id(void *handle, int slot, int stream, int symbol)
   return get_prach_beam_id(fh->packet_processor, slot, stream, symbol);
 }
 
+oru_bfw_block_t *oru_fh_get_prach_bfw(void *handle, int slot, int stream, int symbol)
+{
+  oru_fh_t *fh = (oru_fh_t *)handle;
+  AssertFatal(fh, "Invalid handle\n");
+  return get_prach_bfw(fh->packet_processor, slot, stream, symbol);
+}
+
 int oru_fh_poll_ul_job(void *handle, ul_job_t *job) {
   oru_fh_t *fh = (oru_fh_t *)handle;
   AssertFatal(fh, "Invalid handle\n");

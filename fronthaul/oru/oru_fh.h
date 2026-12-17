@@ -157,6 +157,13 @@ int oru_fh_poll_ul_job(void *handle, ul_job_t *job);
 int oru_fh_get_prach_beam_id(void *handle, int slot, int stream, int symbol);
 
 /**
+ * @brief Get a retained reference to the dynamic BFW block for a PRACH section, if any.
+ *
+ * Caller must call oru_bfw_release() on a non-NULL return value.
+ */
+oru_bfw_block_t *oru_fh_get_prach_bfw(void *handle, int slot, int stream, int symbol);
+
+/**
  * @brief Get the DL-direction symbol bitmask for the configured TDD pattern.
  *
  * @param handle Pointer to the fronthaul handle.

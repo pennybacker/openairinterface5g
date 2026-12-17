@@ -251,6 +251,7 @@ static bool ul_calendar_park(ul_calendar_t *cal, ORU_t *oru, const ul_job_t *job
     }
   }
   __atomic_fetch_add(&oru->ul_cal_overflow_dropped, 1, __ATOMIC_RELAXED);
+  oru_bfw_release(job->bfw);
   RATELIMIT(UL_CAL_ERR_LOG_RATELIMIT, {
     LOG_W(PHY, "[ORU south] UL calendar entry full (%d jobs) at symbol %lu, dropping job ant=%d\n",
           UL_CAL_JOBS_PER_SYMBOL, (unsigned long)abs_symbol, job->antenna_id);
@@ -264,6 +265,7 @@ static void ul_calendar_dispatch(work_q_t *beam_q, work_q_t *fft_q, ORU_t *oru, 
 {
   const int sym = job->symbol + symbols_sent;
   for (int k = 0; k < count; k++) {
+    oru_bfw_retain(job->bfw);
     dispatch_ul_fft(fft_q, beam_q, oru, job->frame, job->slot_in_frame, sym + k, job, 1);
   }
 }
@@ -278,6 +280,7 @@ static void ul_calendar_add(ul_calendar_t *cal, work_q_t *beam_q, work_q_t *fft_
 
   if (diff <= -NR_SYMBOLS_PER_SLOT) {
     __atomic_fetch_add(&oru->ul_symbols_missed, 1, __ATOMIC_RELAXED);
+    oru_bfw_release(job->bfw);
     RATELIMIT(UL_SYMBOL_MISS_LOG_RATELIMIT, {
       LOG_W(PHY, "[ORU south] missed UL symbol %d.%d.%d, dropping job ant=%d\n",
             job->frame, job->slot_in_frame, job->symbol, job->antenna_id);
@@ -286,6 +289,7 @@ static void ul_calendar_add(ul_calendar_t *cal, work_q_t *beam_q, work_q_t *fft_
   }
   if (diff >= UL_CAL_SLOTS * NR_SYMBOLS_PER_SLOT) {
     __atomic_fetch_add(&oru->ul_cal_horizon_dropped, 1, __ATOMIC_RELAXED);
+    oru_bfw_release(job->bfw);
     RATELIMIT(UL_CAL_ERR_LOG_RATELIMIT, {
       LOG_W(PHY, "[ORU south] UL job %d.%d.%d declared %ld symbols ahead (calendar horizon %d), dropping\n",
             job->frame, job->slot_in_frame, job->symbol, (long)diff, UL_CAL_SLOTS * NR_SYMBOLS_PER_SLOT);
@@ -303,6 +307,8 @@ static void ul_calendar_add(ul_calendar_t *cal, work_q_t *beam_q, work_q_t *fft_
   }
   if (due < job->num_symbols) {
     ul_calendar_park(cal, oru, job, due, job_abs + due);
+  } else {
+    oru_bfw_release(job->bfw);
   }
 }
 
@@ -319,9 +325,12 @@ static void ul_calendar_tick(ul_calendar_t *cal, work_q_t *beam_q, work_q_t *fft
     if (!entry->active) {
       continue;
     }
+    oru_bfw_retain(entry->job.bfw);
     batch[nb_batch++] = entry->job;
     if (entry->symbols_sent + 1 < entry->job.num_symbols) {
       ul_calendar_park(cal, oru, &entry->job, entry->symbols_sent + 1, reader_abs + 1);
+    } else {
+      oru_bfw_release(entry->job.bfw);
     }
     entry->active = false;
   }
@@ -973,6 +982,9 @@ anchor_ready:
       continue;
     }
     assemble_dl_symbol(oru, slot, symbol, txDataF_ptr, fp->N_RB_DL, dl_streams, num_streams);
+    for (int s = 0; s < num_streams; s++) {
+      oru_bfw_release(dl_streams[s].bfw);
+    }
     uint64_t abs_symbol = num_frames * (fp->slots_per_frame * fp->symbols_per_slot) + slot * fp->symbols_per_slot + symbol;
     dl_symbol_process(oru, frame, slot, symbol, txDataF_ptr, timestamp, abs_symbol);
     if (frame % 256 == 0 && slot == 0 && symbol == 0) {
@@ -1159,6 +1171,7 @@ static void ul_worker_pool_task(void *args)
 {
   ul_work_item_t *item = args;
   receive_pusch(item->oru, item->frame, item->slot, item->symbol, &item->job, item->ant_fft);
+  oru_bfw_release(item->job.bfw);
   // Read fft_slot before releasing the beam slot: after work_q_done() a producer may reuse it.
   ul_fft_item_t *fft = item->fft_slot;
   work_q_done(item->queue, item);
@@ -1224,6 +1237,7 @@ static void ul_fft_pool_task(void *args)
     void *slot = work_q_push(q, &beam);
     if (slot == NULL) {
       __atomic_fetch_add(&oru->ul_dropped_jobs, 1, __ATOMIC_RELAXED);
+      oru_bfw_release(item->jobs[i].bfw);
       // This push never reached a worker: release the slot ourselves.
       if (atomic_fetch_sub(&item->refs, 1) == 1) {
         work_q_done(item->queue, item);
@@ -1265,6 +1279,9 @@ static void dispatch_ul_fft(work_q_t *fft_q,
   if (slot_ptr == NULL) {
     // FFT queue is a few symbols behind: dropping the whole symbol is equivalent to dropping
     // its jobs individually at this point.
+    for (int i = 0; i < nb_jobs; i++) {
+      oru_bfw_release(jobs[i].bfw);
+    }
     __atomic_fetch_add(&oru->ul_dropped_jobs, nb_jobs, __ATOMIC_RELAXED);
     RATELIMIT(UL_CAL_ERR_LOG_RATELIMIT, {
       LOG_W(PHY, "[ORU south] UL FFT queue full at symbol %d.%d.%d, dropping %d jobs\n",
