@@ -488,6 +488,149 @@ TEST(oru_beamforming, ul_combine_prbs_matches_full_window)
   }
 }
 
+// Dynamic SE 1: two streams superposed onto 4 TXRUs even when nb_fh_streams == 0, with rotation folded.
+TEST(oru_beamforming, dynamic_ext1_dl_two_streams_superposition)
+{
+  oru_codebook_t cb = {0}; // nb_fh_streams == 0 (pure dynamic BFW)
+  c16_t rotation = {.r = 23170, .i = 23170};
+
+  c16_t w0[4] = {{20000, 1000}, {-10000, 12000}, {5000, -15000}, {16000, 0}};
+  c16_t w1[4] = {{-8000, 9000}, {14000, -6000}, {0, 18000}, {-12000, -4000}};
+  oru_bfw_block_t bfw0 = {.refs = 1, .kind = ORU_BFW_EXT1, .num_weights = 4, .num_bundles = 1, .weights = w0};
+  oru_bfw_block_t bfw1 = {.refs = 1, .kind = ORU_BFW_EXT1, .num_weights = 4, .num_bundles = 1, .weights = w1};
+
+  uint32_t iq0[NR_NB_SC_PER_RB], iq1[NR_NB_SC_PER_RB];
+  fill_iq(iq0, NR_NB_SC_PER_RB, 100);
+  fill_iq(iq1, NR_NB_SC_PER_RB, -70);
+
+  dl_iq_stream_t streams[2] = {
+      {.ant_id = 0, .beam_id = 0, .start_prb = 0, .num_prb = 1, .iq = iq0, .bfw = &bfw0},
+      {.ant_id = 1, .beam_id = 0, .start_prb = 0, .num_prb = 1, .iq = iq1, .bfw = &bfw1},
+  };
+
+  c16_t tx[4][N_SC];
+  c16_t *tx_ptr[4] = {tx[0], tx[1], tx[2], tx[3]};
+  combine_dl_streams(tx_ptr, 4, N_SC, streams, 2, &cb, rotation);
+
+  for (int a = 0; a < 4; a++) {
+    c16_t wr0 = c16mulShiftSat(w0[a], rotation, 15);
+    c16_t wr1 = c16mulShiftSat(w1[a], rotation, 15);
+    for (int i = 0; i < NR_NB_SC_PER_RB; i++) {
+      c16_t p0 = c16mulShift(((c16_t *)iq0)[i], wr0, 15);
+      c16_t p1 = c16mulShift(((c16_t *)iq1)[i], wr1, 15);
+      EXPECT_NEAR(tx[a][i].r, p0.r + p1.r, 2) << "ant " << a << " re " << i;
+      EXPECT_NEAR(tx[a][i].i, p0.i + p1.i, 2) << "ant " << a << " re " << i;
+    }
+    assert_zero(tx[a] + NR_NB_SC_PER_RB, NR_NB_SC_PER_RB);
+  }
+}
+
+// Dynamic SE 11: 3 bundles (num_bund_prb=2, bundle_offset=1, section_start_prb=1) split across two
+// U-Plane fragments (PRB 1..2 and PRB 3..4). PRB 1 -> bundle 0, PRBs 2..3 -> bundle 1, PRB 4 -> bundle 2.
+TEST(oru_beamforming, dynamic_ext11_dl_bundled_and_fragmented)
+{
+  constexpr int n_rb = 6;
+  constexpr int n_sc = n_rb * NR_NB_SC_PER_RB;
+  oru_codebook_t cb = {0};
+  c16_t rotation = {.r = 32767, .i = 0};
+
+  c16_t w[3 * 2] = {
+      {24000, 0}, {0, 16000},      // bundle 0
+      {-16000, 8000}, {12000, 0},  // bundle 1
+      {0, -20000}, {-10000, 10000} // bundle 2
+  };
+  oru_bfw_block_t bfw = {
+      .refs = 1,
+      .kind = ORU_BFW_EXT11,
+      .num_weights = 2,
+      .bundle_offset = 1,
+      .num_bund_prb = 2,
+      .section_start_prb = 1,
+      .num_bundles = 3,
+      .weights = w,
+  };
+
+  uint32_t frag0_iq[2 * NR_NB_SC_PER_RB], frag1_iq[2 * NR_NB_SC_PER_RB];
+  fill_iq(frag0_iq, 2 * NR_NB_SC_PER_RB, 150);
+  fill_iq(frag1_iq, 2 * NR_NB_SC_PER_RB, -120);
+
+  dl_iq_stream_t streams[2] = {
+      {.ant_id = 0, .beam_id = 0, .start_prb = 1, .num_prb = 2, .iq = frag0_iq, .bfw = &bfw},
+      {.ant_id = 0, .beam_id = 0, .start_prb = 3, .num_prb = 2, .iq = frag1_iq, .bfw = &bfw},
+  };
+
+  c16_t tx[2][n_sc];
+  c16_t *tx_ptr[2] = {tx[0], tx[1]};
+  combine_dl_streams(tx_ptr, 2, n_sc, streams, 2, &cb, rotation);
+
+  const int expected_bundle[4] = {0, 1, 1, 2}; // for PRBs 1, 2, 3, 4
+  for (int a = 0; a < 2; a++) {
+    assert_zero(tx[a], NR_NB_SC_PER_RB); // PRB 0 untouched
+    assert_zero(tx[a] + 5 * NR_NB_SC_PER_RB, NR_NB_SC_PER_RB); // PRB 5 untouched
+    for (int rel_p = 0; rel_p < 4; rel_p++) {
+      const int prb = 1 + rel_p;
+      const int b = expected_bundle[rel_p];
+      const c16_t *src = (rel_p < 2) ? ((c16_t *)frag0_iq + rel_p * NR_NB_SC_PER_RB)
+                                     : ((c16_t *)frag1_iq + (rel_p - 2) * NR_NB_SC_PER_RB);
+      c16_t wr = c16mulShiftSat(w[b * 2 + a], rotation, 15);
+      for (int i = 0; i < NR_NB_SC_PER_RB; i++) {
+        c16_t exp = c16mulShift(src[i], wr, 15);
+        EXPECT_NEAR(tx[a][prb * NR_NB_SC_PER_RB + i].r, exp.r, rotate_q15_tolerance) << "ant " << a << " prb " << prb;
+        EXPECT_NEAR(tx[a][prb * NR_NB_SC_PER_RB + i].i, exp.i, rotate_q15_tolerance) << "ant " << a << " prb " << prb;
+      }
+    }
+  }
+}
+
+// Dynamic UL SE 1 (FD) and SE 11 (per-bundle PRBs) combine across 2 RX antennas.
+TEST(oru_beamforming, dynamic_ul_ext1_and_ext11)
+{
+  constexpr int n_rb = 4;
+  constexpr int n_sc = n_rb * NR_NB_SC_PER_RB;
+  c16_t rx0[n_sc], rx1[n_sc], out_fd[n_sc], out_prb[n_sc];
+  fill_iq((uint32_t *)rx0, n_sc, 200);
+  fill_iq((uint32_t *)rx1, n_sc, -150);
+  const c16_t *fft[2] = {rx0, rx1};
+
+  c16_t w_ext1[2] = {{20000, 4000}, {-12000, 10000}};
+  oru_bfw_block_t bfw1 = {.refs = 1, .kind = ORU_BFW_EXT1, .num_weights = 2, .num_bundles = 1, .weights = w_ext1};
+  combine_ul_dynamic_fd(fft, 2, 0, n_sc, &bfw1, out_fd);
+  for (int k = 0; k < n_sc; k++) {
+    c16_t e0 = c16mulShift(rx0[k], w_ext1[0], 15);
+    c16_t e1 = c16mulShift(rx1[k], w_ext1[1], 15);
+    EXPECT_NEAR(out_fd[k].r, e0.r + e1.r, 2);
+    EXPECT_NEAR(out_fd[k].i, e0.i + e1.i, 2);
+  }
+
+  c16_t w_ext11[3 * 2] = {
+      {18000, 0}, {0, 14000},      // bundle 0: PRB 0
+      {-10000, 6000}, {12000, 0},  // bundle 1: PRB 1..2
+      {0, -16000}, {-8000, 8000},  // bundle 2: PRB 3
+  };
+  oru_bfw_block_t bfw11 = {
+      .refs = 1,
+      .kind = ORU_BFW_EXT11,
+      .num_weights = 2,
+      .bundle_offset = 1,
+      .num_bund_prb = 2,
+      .section_start_prb = 0,
+      .num_bundles = 3,
+      .weights = w_ext11,
+  };
+  combine_ul_dynamic_prbs(fft, 2, n_sc, 0, n_rb, &bfw11, out_prb);
+  const int exp_b[4] = {0, 1, 1, 2};
+  for (int p = 0; p < n_rb; p++) {
+    const c16_t *wb = &w_ext11[exp_b[p] * 2];
+    for (int i = 0; i < NR_NB_SC_PER_RB; i++) {
+      const int k = p * NR_NB_SC_PER_RB + i;
+      c16_t e0 = c16mulShift(rx0[k], wb[0], 15);
+      c16_t e1 = c16mulShift(rx1[k], wb[1], 15);
+      EXPECT_NEAR(out_prb[k].r, e0.r + e1.r, 2) << "prb " << p << " re " << i;
+      EXPECT_NEAR(out_prb[k].i, e0.i + e1.i, 2) << "prb " << p << " re " << i;
+    }
+  }
+}
+
 int main(int argc, char **argv)
 {
   logInit();

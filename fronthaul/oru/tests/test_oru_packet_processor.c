@@ -3965,6 +3965,167 @@ void test_cplane_builders()
   printf("C-Plane builders round-trip passed!\n");
 }
 
+static void test_dynamic_bfw_dl_ul_and_cache_no_leak(void)
+{
+  printf("Testing dynamic BFW capture (SE 1, SE 11, disableBFWs cache, asymmetric DL/UL, no leaks)...\n");
+  const int mu = 1;
+  void *ctx = init_packet_processor(mu,
+                                    24,
+                                    200,
+                                    400,
+                                    100,
+                                    300,
+                                    2,
+                                    2,
+                                    0,
+                                    0,
+                                    5,
+                                    test_alloc_mbuf,
+                                    test_send_mbuf,
+                                    NULL,
+                                    9600,
+                                    ru_ports(0),
+                                    FH_COMP_NONE,
+                                    0);
+  assert(ctx != NULL);
+  set_num_bf_weights_dir(ctx, 4, 2); // asymmetric 4T2R
+
+  unsigned int small0 = 0, bundle0 = 0;
+  test_get_bfw_pool_free_counts(ctx, &small0, &bundle0);
+  assert(small0 > 0 && bundle0 > 0);
+
+  handle_absolute_symbol_tick(ctx, 999);
+
+  // 1) DL SE 1 with 4 uncompressed Q1.15 weights, beamId = 7 on symbol 1005 (DL slot 1, sym 11)
+  // SE 1 header is 3 bytes (extType, extLen, bfwCompHdr) + 16 bytes weights + 1 byte pad = 20 bytes (5 words)
+  const c16_t dl_w[4] = {{1111, -2222}, {3333, -4444}, {5555, -6666}, {7777, -8888}};
+  uint8_t ext1_dl[3 + 4 * 4 + 1] = {0};
+  ext1_dl[0] = XRAN_CP_SECTIONEXTCMD_1;
+  ext1_dl[1] = sizeof(ext1_dl) / 4;
+  ext1_dl[2] = 0; // uncompressed 16-bit
+  for (int i = 0; i < 4; i++) {
+    uint16_t r_be = rte_cpu_to_be_16((uint16_t)dl_w[i].r);
+    uint16_t i_be = rte_cpu_to_be_16((uint16_t)dl_w[i].i);
+    memcpy(ext1_dl + 3 + i * 4, &r_be, 2);
+    memcpy(ext1_dl + 3 + i * 4 + 2, &i_be, 2);
+  }
+  const test_section1_t dl_s1 = {.section_id = 1, .beam_id = 7, .start_prbc = 2, .num_prbc = 4, .ext = ext1_dl, .ext_len = sizeof(ext1_dl)};
+  send_cplane_sections(ctx, XRAN_DIR_DL, mu, 1005, 1, &dl_s1, 1);
+  send_dl_uplane(ctx, mu, 1005, 1, 2, 4, 0x1234);
+
+  // 2) DL SE 11 with 2 bundles (numBundPrb=2, beamIds 10 & 11, 4 weights each) on symbol 1006 (DL slot 1, sym 12)
+  const c16_t b0_w[4] = {{100, 200}, {300, 400}, {500, 600}, {700, 800}};
+  const c16_t b1_w[4] = {{-100, -200}, {-300, -400}, {-500, -600}, {-700, -800}};
+  uint8_t ext11_dl[6 + 2 * (2 + 16) + 2] = {0}; // 44 bytes = 11 words
+  ext11_dl[0] = XRAN_CP_SECTIONEXTCMD_11;
+  ext11_dl[1] = 0;
+  ext11_dl[2] = sizeof(ext11_dl) / 4;
+  ext11_dl[3] = 0; // disableBFWs=0, RAD=0, bundleOffset=0
+  ext11_dl[4] = 2; // numBundPrb=2
+  ext11_dl[5] = 0; // uncompressed 16-bit
+  uint8_t *p = ext11_dl + 6;
+  for (int b = 0; b < 2; b++) {
+    uint16_t bid_be = rte_cpu_to_be_16(10 + b);
+    memcpy(p, &bid_be, 2);
+    p += 2;
+    const c16_t *w = b == 0 ? b0_w : b1_w;
+    for (int i = 0; i < 4; i++) {
+      uint16_t r_be = rte_cpu_to_be_16((uint16_t)w[i].r);
+      uint16_t i_be = rte_cpu_to_be_16((uint16_t)w[i].i);
+      memcpy(p, &r_be, 2);
+      memcpy(p + 2, &i_be, 2);
+      p += 4;
+    }
+  }
+  const test_section1_t dl_s11 = {.section_id = 2, .beam_id = 0, .start_prbc = 0, .num_prbc = 4, .ext = ext11_dl, .ext_len = sizeof(ext11_dl)};
+  send_cplane_sections(ctx, XRAN_DIR_DL, mu, 1006, 1, &dl_s11, 1);
+  send_dl_uplane(ctx, mu, 1006, 2, 0, 4, 0x5678);
+
+  // 3) DL SE 11 with disableBFWs=1 referencing cached beamIds 10 & 11 on symbol 1007 (DL slot 1, sym 13)
+  uint8_t ext11_cached[5 + 2 * 2 + 3] = {0}; // 12 bytes = 3 words
+  ext11_cached[0] = XRAN_CP_SECTIONEXTCMD_11;
+  ext11_cached[1] = 0;
+  ext11_cached[2] = sizeof(ext11_cached) / 4;
+  ext11_cached[3] = 0x80; // disableBFWs=1
+  ext11_cached[4] = 2; // numBundPrb=2
+  uint16_t b10_be = rte_cpu_to_be_16(10);
+  uint16_t b11_be = rte_cpu_to_be_16(11);
+  memcpy(ext11_cached + 5, &b10_be, 2);
+  memcpy(ext11_cached + 7, &b11_be, 2);
+  const test_section1_t dl_s11_c = {.section_id = 3, .beam_id = 0, .start_prbc = 0, .num_prbc = 4, .ext = ext11_cached, .ext_len = sizeof(ext11_cached)};
+  send_cplane_sections(ctx, XRAN_DIR_DL, mu, 1007, 1, &dl_s11_c, 1);
+  send_dl_uplane(ctx, mu, 1007, 3, 0, 4, 0x9abc);
+
+  // Flush DL symbols 1005..1007
+  handle_absolute_symbol_tick(ctx, 1010);
+
+  dl_iq_stream_t streams[MAX_DL_FRAGMENTS_PER_SYMBOL];
+  uint32_t iq_arena[DL_IQ_ARENA_PRBS(24) * 12];
+  uint64_t hf;
+  int fr, sl, sy;
+  int checked_dl = 0;
+  while (get_ready_job_count(ctx) > 0) {
+    int n = read_dl_iq_streams(ctx, streams, iq_arena, MAX_DL_FRAGMENTS_PER_SYMBOL, &hf, &fr, &sl, &sy);
+    for (int i = 0; i < n; i++) {
+      if (streams[i].bfw != NULL) {
+        if (streams[i].bfw->kind == ORU_BFW_EXT1) {
+          assert(streams[i].bfw->num_weights == 4);
+          assert(streams[i].bfw->section_start_prb == 2);
+          for (int a = 0; a < 4; a++) {
+            assert(streams[i].bfw->weights[a].r == dl_w[a].r && streams[i].bfw->weights[a].i == dl_w[a].i);
+          }
+          checked_dl++;
+        } else if (streams[i].bfw->kind == ORU_BFW_EXT11) {
+          assert(streams[i].bfw->num_weights == 4);
+          assert(streams[i].bfw->num_bundles == 2);
+          for (int a = 0; a < 4; a++) {
+            assert(streams[i].bfw->weights[a].r == b0_w[a].r && streams[i].bfw->weights[a].i == b0_w[a].i);
+            assert(streams[i].bfw->weights[4 + a].r == b1_w[a].r && streams[i].bfw->weights[4 + a].i == b1_w[a].i);
+          }
+          checked_dl++;
+        }
+        oru_bfw_release(streams[i].bfw);
+      }
+    }
+  }
+  assert(checked_dl == 3);
+
+  // 4) UL SE 1 with 2 weights (asymmetric nb_rx = 2) on a UL symbol (slot 3 of 5-slot pattern: sym 1022..1035)
+  // SE 1 header is 3 bytes + 8 bytes weights + 1 byte pad = 12 bytes (3 words)
+  handle_absolute_symbol_tick(ctx, 1020);
+  const c16_t ul_w[2] = {{12345, -23456}, {-11111, 22222}};
+  uint8_t ext1_ul[3 + 2 * 4 + 1] = {0};
+  ext1_ul[0] = XRAN_CP_SECTIONEXTCMD_1;
+  ext1_ul[1] = sizeof(ext1_ul) / 4;
+  ext1_ul[2] = 0;
+  for (int i = 0; i < 2; i++) {
+    uint16_t r_be = rte_cpu_to_be_16((uint16_t)ul_w[i].r);
+    uint16_t i_be = rte_cpu_to_be_16((uint16_t)ul_w[i].i);
+    memcpy(ext1_ul + 3 + i * 4, &r_be, 2);
+    memcpy(ext1_ul + 3 + i * 4 + 2, &i_be, 2);
+  }
+  const test_section1_t ul_s1 = {.section_id = 4, .beam_id = 3, .start_prbc = 0, .num_prbc = 4, .ext = ext1_ul, .ext_len = sizeof(ext1_ul)};
+  send_cplane_sections(ctx, XRAN_DIR_UL, mu, 1026, 1, &ul_s1, 1);
+
+  ul_job_t ujob;
+  assert(poll_ul_job(ctx, &ujob) == 0);
+  assert(ujob.bfw != NULL);
+  assert(ujob.bfw->kind == ORU_BFW_EXT1);
+  assert(ujob.bfw->num_weights == 2);
+  assert(ujob.bfw->weights[0].r == ul_w[0].r && ujob.bfw->weights[0].i == ul_w[0].i);
+  assert(ujob.bfw->weights[1].r == ul_w[1].r && ujob.bfw->weights[1].i == ul_w[1].i);
+  oru_bfw_release(ujob.bfw);
+
+  // Verify zero leaks across both pools
+  unsigned int small1 = 0, bundle1 = 0;
+  test_get_bfw_pool_free_counts(ctx, &small1, &bundle1);
+  assert(small1 == small0);
+  assert(bundle1 == bundle0);
+
+  cleanup_packet_processor(ctx);
+  printf("Dynamic BFW DL/UL capture, cache & zero-leak test passed!\n");
+}
+
 int main(int argc, char **argv)
 {
   setup_dpdk(argc, argv);
@@ -4044,6 +4205,8 @@ int main(int argc, char **argv)
   test_large_delay_profile();
   usleep(10000);
   test_cplane_builders();
+  usleep(10000);
+  test_dynamic_bfw_dl_ul_and_cache_no_leak();
   usleep(10000);
 
   printf("All tests passed!\n");
