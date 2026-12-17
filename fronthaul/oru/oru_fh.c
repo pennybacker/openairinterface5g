@@ -133,6 +133,8 @@ void *oru_fh_init(oru_fh_config_t *cfg)
                                                cfg->prach_kbar);
   if (cfg->comp_hdr_type == FH_COMP_HDR_STATIC)
     set_static_compression(fh->packet_processor, cfg->iq_width, cfg->iq_width_prach);
+  if (cfg->num_dl_bf_weights > 0 || cfg->num_ul_bf_weights > 0)
+    set_num_bf_weights_dir(fh->packet_processor, cfg->num_dl_bf_weights, cfg->num_ul_bf_weights);
 
   return fh;
 }

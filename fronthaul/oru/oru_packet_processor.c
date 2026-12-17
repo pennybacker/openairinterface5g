@@ -149,7 +149,8 @@ typedef struct {
   rte_spinlock_t ul_send_lock;
   size_t mtu;
   fh_comp_method_t comp_method;
-  int num_bf_weights;
+  int num_dl_bf_weights;
+  int num_ul_bf_weights;
   // static compression: IQ widths of comp_method in both directions, 0 when dynamic
   uint8_t static_iq_width;
   uint8_t static_prach_iq_width;
@@ -290,14 +291,24 @@ void *init_packet_processor(int numerology,
 
 // Number of (bfwI, bfwQ) pairs per ext1/ext11 weight vector (M-plane array element count). The ext11 buffers are sized
 // for ORU_MAX_BF_WEIGHTS, so changing it while C-plane traffic runs can't overflow them.
-void set_num_bf_weights(void *context, int num_bf_weights)
+void set_num_bf_weights_dir(void *context, int num_dl_bf_weights, int num_ul_bf_weights)
 {
   oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
-  AssertFatal(num_bf_weights >= 0 && num_bf_weights <= ORU_MAX_BF_WEIGHTS,
-              "num_bf_weights %d out of range [0..%d]\n",
-              num_bf_weights,
+  AssertFatal(num_dl_bf_weights >= 0 && num_dl_bf_weights <= ORU_MAX_BF_WEIGHTS,
+              "num_dl_bf_weights %d out of range [0..%d]\n",
+              num_dl_bf_weights,
               ORU_MAX_BF_WEIGHTS);
-  ctx->num_bf_weights = num_bf_weights;
+  AssertFatal(num_ul_bf_weights >= 0 && num_ul_bf_weights <= ORU_MAX_BF_WEIGHTS,
+              "num_ul_bf_weights %d out of range [0..%d]\n",
+              num_ul_bf_weights,
+              ORU_MAX_BF_WEIGHTS);
+  ctx->num_dl_bf_weights = num_dl_bf_weights;
+  ctx->num_ul_bf_weights = num_ul_bf_weights;
+}
+
+void set_num_bf_weights(void *context, int num_bf_weights)
+{
+  set_num_bf_weights_dir(context, num_bf_weights, num_bf_weights);
 }
 
 oru_eaxc_lists_t oru_eaxc_ru_port_lists(int prach_eaxc_offset)
@@ -922,7 +933,8 @@ static const uint8_t *parse_section_extensions(oru_packet_processor_context_t *c
                                                const uint8_t *ext,
                                                const uint8_t *end,
                                                bool ef,
-                                               int num_prb);
+                                               int num_prb,
+                                               bool is_dl);
 
 void handle_prach_cplane_packet(oru_packet_processor_context_t *ctx,
                                 void *pkt,
@@ -983,7 +995,7 @@ void handle_prach_cplane_packet(oru_packet_processor_context_t *ctx,
     // another SCS aren't supported. numPrbc 0 is then all carrier PRBs (7.5.3.6).
     const int num_prb = section->hdr.u1.common.numPrbc == 0 ? ctx->num_prb : section->hdr.u1.common.numPrbc;
     // Validates ext1/ext11 formatting as for Type 1; weights are extracted in a later stage
-    const uint8_t *next = parse_section_extensions(ctx, sect + sizeof(*section), end, section->hdr.u.s3.ef, num_prb);
+    const uint8_t *next = parse_section_extensions(ctx, sect + sizeof(*section), end, section->hdr.u.s3.ef, num_prb, false);
     const uint16_t section_id = section->hdr.u1.common.sectionId;
     if (section_id != SECTION_ID_UNCOUPLED && fh_bitmap_test(cited, section_id)) {
       ctx->stats.cplane_section_repeated++;
@@ -1017,28 +1029,30 @@ static void count_section_ext_error(oru_packet_processor_context_t *ctx, uint8_t
 
 // Decodes the weights of an ext1 of ext_len bytes. They are only validated: applying them is a later stage.
 // Returns false if they don't decode.
-static bool parse_section_ext1(oru_packet_processor_context_t *ctx, const uint8_t *ext, size_t ext_len)
+static bool parse_section_ext1(oru_packet_processor_context_t *ctx, const uint8_t *ext, size_t ext_len, bool is_dl)
 {
   ctx->stats.cplane_ext1_received++;
-  if (ctx->num_bf_weights == 0)
+  const int n_weights = is_dl ? ctx->num_dl_bf_weights : ctx->num_ul_bf_weights;
+  if (n_weights == 0)
     return true;
   c16_t weights[ORU_MAX_BF_WEIGHTS];
-  return xran_decode_bfw_ext1(ext, ext_len, ctx->num_bf_weights, weights) == XRAN_EXT_OK;
+  return xran_decode_bfw_ext1(ext, ext_len, n_weights, weights) == XRAN_EXT_OK;
 }
 
 // Decodes the beamIds and weights of an ext11 of ext_len bytes for a section of num_prb PRBs, the same way as ext1.
 // Returns false if they don't decode.
-static bool parse_section_ext11(oru_packet_processor_context_t *ctx, const uint8_t *ext, size_t ext_len, int num_prb)
+static bool parse_section_ext11(oru_packet_processor_context_t *ctx, const uint8_t *ext, size_t ext_len, int num_prb, bool is_dl)
 {
   ctx->stats.cplane_ext11_received++;
-  if (ctx->num_bf_weights == 0)
+  const int n_weights = is_dl ? ctx->num_dl_bf_weights : ctx->num_ul_bf_weights;
+  if (n_weights == 0)
     return true;
   xran_bfw_ext11_hdr_t hdr;
   int n_bundles;
   return xran_decode_bfw_ext11(ext,
                                ext_len,
                                num_prb,
-                               ctx->num_bf_weights,
+                               n_weights,
                                ctx->ext11_max_bundles,
                                &hdr,
                                &n_bundles,
@@ -1054,7 +1068,8 @@ static const uint8_t *parse_section_extensions(oru_packet_processor_context_t *c
                                                const uint8_t *ext,
                                                const uint8_t *end,
                                                bool ef,
-                                               int num_prb)
+                                               int num_prb,
+                                               bool is_dl)
 {
   // Walk the extension chain until ef is 0
   while (ef) {
@@ -1073,10 +1088,10 @@ static const uint8_t *parse_section_extensions(oru_packet_processor_context_t *c
     bool valid = true;
     switch (ext_type) {
       case XRAN_CP_SECTIONEXTCMD_1:
-        valid = parse_section_ext1(ctx, ext, ext_len);
+        valid = parse_section_ext1(ctx, ext, ext_len, is_dl);
         break;
       case XRAN_CP_SECTIONEXTCMD_11:
-        valid = parse_section_ext11(ctx, ext, ext_len, num_prb);
+        valid = parse_section_ext11(ctx, ext, ext_len, num_prb, is_dl);
         break;
       default: // skipped
         break;
@@ -1183,7 +1198,7 @@ static void handle_section1_message(oru_packet_processor_context_t *ctx,
     xran_swap_be64_inplace(section);
     // Validates ext1/ext11 formatting; weights are extracted in a later stage
     int num_prb = section->hdr.u1.common.numPrbc == 0 ? ctx->num_prb : section->hdr.u1.common.numPrbc;
-    const uint8_t *next = parse_section_extensions(ctx, sect + sizeof(*section), end, section->hdr.u.s1.ef, num_prb);
+    const uint8_t *next = parse_section_extensions(ctx, sect + sizeof(*section), end, section->hdr.u.s1.ef, num_prb, is_dl);
     const uint16_t section_id = section->hdr.u1.common.sectionId;
     if (section_id != SECTION_ID_UNCOUPLED && fh_bitmap_test(cited, section_id)) {
       ctx->stats.cplane_section_repeated++;

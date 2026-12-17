@@ -196,6 +196,7 @@ void write_ul_iq(void *context, uint32_t *rxdataF, int symbol, const ul_job_t *j
 void write_prach_iq(void *context, uint32_t **txdataF, int nb_rx, int frame, int slot_in_frame, int symbol);
 void cleanup_packet_processor(void *context);
 void set_num_bf_weights(void *context, int num_bf_weights);
+void set_num_bf_weights_dir(void *context, int num_dl_bf_weights, int num_ul_bf_weights);
 // Static U-Plane compression, an M-Plane setting: comp_method in both directions at iq_width (PRACH: prach_iq_width,
 // 0 = iq_width), with no udCompHdr in the U-Plane. iq_width 0 keeps the dynamic compression: DL takes the IQ width from
 // the udCompHdr of each U-Plane section, and UL the method and IQ width from the C-Plane udCompHdr. cuBB always sends a

@@ -77,6 +77,7 @@ typedef struct {
   oru_codebook_t codebook;
   // UL Rx combine weights (PUSCH, PRACH): ul_codebook_weights if set, else a copy of codebook
   oru_codebook_t ul_codebook;
+  bool dynamic_bfw;
   bool threequarter_fs;
 
   // Real-time Self-diagnosis metrics

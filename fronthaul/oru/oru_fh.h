@@ -45,6 +45,9 @@ typedef struct {
   fh_tdd_pattern_t tdd_pattern;
   oru_eaxc_lists_t eaxc_lists; // the configured lists, or oru_eaxc_ru_port_lists(prach_eaxc_offset)
   int prach_kbar;
+  // Number of (bfwI, bfwQ) pairs per SE 1 / SE 11 weight vector (0 disables dynamic BFW decoding)
+  int num_dl_bf_weights;
+  int num_ul_bf_weights;
 } oru_fh_config_t;
 
 /**

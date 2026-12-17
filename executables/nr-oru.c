@@ -38,6 +38,7 @@
 #define CONFIG_STRING_CODEBOOK_NB_BEAMS "codebook_nb_beams"
 #define CONFIG_STRING_CODEBOOK_WEIGHTS "codebook_weights"
 #define CONFIG_STRING_UL_CODEBOOK_WEIGHTS "ul_codebook_weights"
+#define CONFIG_STRING_DYNAMIC_BFW "dynamic_bfw"
 #define CONFIG_STRING_ORU_TX_CORE "tx_core"
 
 #define HLP_ORU_TX_BW "set the TX bandwidth list per component carrier"
@@ -61,6 +62,7 @@
 #define HLP_UL_CODEBOOK_WEIGHTS                                                                                               \
   "optional UL Rx combine weights, same layout as codebook_weights (one weight per RX antenna); unset: use codebook_weights." \
   " Lets DL fan one stream out to all antennas while UL keeps one stream per antenna"
+#define HLP_DYNAMIC_BFW "enable dynamic C-Plane beamforming weights (O-RAN SE 1 and SE 11; 0=disabled, 1=enabled)"
 #define HLP_ORU_THREEQUARTER_FS "set the 3/4 sampling frequency"
 
 // clang-format off
@@ -83,6 +85,7 @@
   {CONFIG_STRING_CODEBOOK_NB_BEAMS,             HLP_CODEBOOK_NB_BEAMS,              0,    .iptr=NULL,       .defintval=0,                 TYPE_INT,          0}, \
   {CONFIG_STRING_CODEBOOK_WEIGHTS,              HLP_CODEBOOK_WEIGHTS,               0,    .iptr=NULL,       .defintarrayval=NULL,          TYPE_INTARRAY,     0}, \
   {CONFIG_STRING_UL_CODEBOOK_WEIGHTS,           HLP_UL_CODEBOOK_WEIGHTS,            0,    .iptr=NULL,       .defintarrayval=NULL,          TYPE_INTARRAY,     0}, \
+  {CONFIG_STRING_DYNAMIC_BFW,                   HLP_DYNAMIC_BFW,                    0,    .iptr=NULL,       .defintval=0,                  TYPE_INT,          0}, \
   {CONFIG_STRING_ORU_TX_CORE,                   "The CPU core to be used to deploy south write thread for O-RU.", 0, .iptr=NULL, .defintval=-1, TYPE_INT, 0}, \
 }
 
@@ -475,37 +478,62 @@ int get_oru_options(ORU_t *oru)
   oru->num_UL_symbols = *gpd(param, nump, CONFIG_STRING_ORU_NUM_UL_SYMBOLS)->iptr;
   oru->codebook.nb_fh_streams = *gpd(param, nump, CONFIG_STRING_NB_FH_STREAMS)->iptr;
   oru->codebook.nb_beams = *gpd(param, nump, CONFIG_STRING_CODEBOOK_NB_BEAMS)->iptr;
+  oru->dynamic_bfw = *gpd(param, nump, CONFIG_STRING_DYNAMIC_BFW)->iptr != 0;
   AssertFatal(oru->codebook.nb_fh_streams >= 0, "nb_fh_streams %d must be non-negative\n", oru->codebook.nb_fh_streams);
+  if (oru->dynamic_bfw) {
+    AssertFatal(oru->ru->nb_tx <= ORU_MAX_BF_WEIGHTS,
+                "nb_tx %d exceeds dynamic BFW maximum %d\n",
+                oru->ru->nb_tx,
+                ORU_MAX_BF_WEIGHTS);
+    AssertFatal(oru->ru->nb_rx <= ORU_MAX_BF_WEIGHTS,
+                "nb_rx %d exceeds dynamic BFW maximum %d\n",
+                oru->ru->nb_rx,
+                ORU_MAX_BF_WEIGHTS);
+  }
   if (oru->codebook.nb_fh_streams > 0) {
     AssertFatal(oru->codebook.nb_fh_streams <= ORU_CODEBOOK_MAX_STREAMS,
                 "nb_fh_streams %d exceeds maximum %d\n",
                 oru->codebook.nb_fh_streams,
                 ORU_CODEBOOK_MAX_STREAMS);
-    AssertFatal(oru->codebook.nb_beams > 0 && oru->codebook.nb_beams <= ORU_CODEBOOK_MAX_BEAMS,
-                "codebook_nb_beams %d invalid (range 1..%d)\n",
-                oru->codebook.nb_beams,
-                ORU_CODEBOOK_MAX_BEAMS);
     AssertFatal(oru->ru->nb_tx <= ORU_CODEBOOK_MAX_NB_TX, "nb_tx %d exceeds maximum %d\n", oru->ru->nb_tx, ORU_CODEBOOK_MAX_NB_TX);
     AssertFatal(oru->codebook.nb_fh_streams <= oru->ru->nb_tx,
                 "nb_fh_streams %d must not exceed nb_tx %d\n",
                 oru->codebook.nb_fh_streams,
                 oru->ru->nb_tx);
-    // The codebook's antenna axis serves both DL (nb_tx) and UL Rx combining (nb_rx antennas).
-    AssertFatal(oru->ru->nb_rx <= oru->ru->nb_tx,
-                "codebook beamforming needs nb_rx %d <= nb_tx %d (one weight row per RX antenna)\n",
-                oru->ru->nb_rx,
-                oru->ru->nb_tx);
-    read_codebook_weights(gpd(param, nump, CONFIG_STRING_CODEBOOK_WEIGHTS), oru->ru->nb_tx, &oru->codebook);
-    oru->ul_codebook = oru->codebook;
-    const paramdef_t *ul_wgt = gpd(param, nump, CONFIG_STRING_UL_CODEBOOK_WEIGHTS);
-    if (ul_wgt->numelt > 0)
-      read_codebook_weights(ul_wgt, oru->ru->nb_tx, &oru->ul_codebook);
-    LOG_I(NR_PHY,
-          "Codebook beamforming enabled: nb_fh_streams=%d nb_beams=%d nb_tx=%d, UL weights from %s\n",
-          oru->codebook.nb_fh_streams,
-          oru->codebook.nb_beams,
-          oru->ru->nb_tx,
-          ul_wgt->numelt > 0 ? CONFIG_STRING_UL_CODEBOOK_WEIGHTS : CONFIG_STRING_CODEBOOK_WEIGHTS);
+    const paramdef_t *cb_wgt = gpd(param, nump, CONFIG_STRING_CODEBOOK_WEIGHTS);
+    if (cb_wgt->numelt > 0 || !oru->dynamic_bfw) {
+      AssertFatal(oru->codebook.nb_beams > 0 && oru->codebook.nb_beams <= ORU_CODEBOOK_MAX_BEAMS,
+                  "codebook_nb_beams %d invalid (range 1..%d)\n",
+                  oru->codebook.nb_beams,
+                  ORU_CODEBOOK_MAX_BEAMS);
+      // The codebook's antenna axis serves both DL (nb_tx) and UL Rx combining (nb_rx antennas).
+      AssertFatal(oru->ru->nb_rx <= oru->ru->nb_tx,
+                  "codebook beamforming needs nb_rx %d <= nb_tx %d (one weight row per RX antenna)\n",
+                  oru->ru->nb_rx,
+                  oru->ru->nb_tx);
+      read_codebook_weights(cb_wgt, oru->ru->nb_tx, &oru->codebook);
+      oru->ul_codebook = oru->codebook;
+      const paramdef_t *ul_wgt = gpd(param, nump, CONFIG_STRING_UL_CODEBOOK_WEIGHTS);
+      if (ul_wgt->numelt > 0)
+        read_codebook_weights(ul_wgt, oru->ru->nb_tx, &oru->ul_codebook);
+      LOG_I(NR_PHY,
+            "Codebook beamforming enabled: nb_fh_streams=%d nb_beams=%d nb_tx=%d, UL weights from %s\n",
+            oru->codebook.nb_fh_streams,
+            oru->codebook.nb_beams,
+            oru->ru->nb_tx,
+            ul_wgt->numelt > 0 ? CONFIG_STRING_UL_CODEBOOK_WEIGHTS : CONFIG_STRING_CODEBOOK_WEIGHTS);
+    } else {
+      oru->codebook.nb_beams = 0;
+      oru->ul_codebook.nb_fh_streams = oru->codebook.nb_fh_streams;
+      oru->ul_codebook.nb_beams = 0;
+      LOG_I(NR_PHY,
+            "Dynamic BFW beamforming enabled (no static codebook): nb_fh_streams=%d nb_tx=%d nb_rx=%d\n",
+            oru->codebook.nb_fh_streams,
+            oru->ru->nb_tx,
+            oru->ru->nb_rx);
+    }
+  } else if (oru->dynamic_bfw) {
+    LOG_I(NR_PHY, "Dynamic BFW beamforming enabled: nb_tx=%d nb_rx=%d\n", oru->ru->nb_tx, oru->ru->nb_rx);
   }
 
   oru->tx_write.core = *gpd(param, nump, CONFIG_STRING_ORU_TX_CORE)->iptr;
@@ -573,6 +601,10 @@ int get_oru_options(ORU_t *oru)
   fh_cfg->mtu = *gpd(fh_param, nump, CONFIG_STRING_MTU)->iptr;
   fh_cfg->num_prbs = oru->bw_tx[0];
   fh_cfg->numerology = oru->numerology;
+  if (oru->dynamic_bfw) {
+    fh_cfg->num_dl_bf_weights = oru->ru->nb_tx;
+    fh_cfg->num_ul_bf_weights = oru->ru->nb_rx;
+  }
   const int prach_eaxc_offset = *gpd(fh_param, nump, CONFIG_STRING_PRACH_EAXC_OFFSET)->u8ptr;
   const paramdef_t *kbar = gpd(fh_param, nump, CONFIG_STRING_PRACH_KBAR);
   fh_cfg->prach_kbar = kbar->paramflags & PARAMFLAG_PARAMSET ? *kbar->uptr : -1;
